@@ -145,14 +145,28 @@ static void process_fft(void)
     }
 }
 
-// Output FFT magnitude data for 0-10kHz range
+// Output FFT magnitude data as compact text
+// Format: #max_mag,mag0,mag1,mag2,...\n (magnitudes as uint16 scaled 0-65535)
 static void dump_fft_bins(void)
 {
-    printf("bin,freq_hz,magnitude\n");
+    // Find max magnitude for scaling
+    float max_mag = 0.0f;
     for (int i = 0; i < NUM_BINS; i++) {
-        float freq = i * FREQ_RES;
-        printf("%d,%.1f,%.2f\n", i, freq, magnitudes[i]);
+        if (magnitudes[i] > max_mag) {
+            max_mag = magnitudes[i];
+        }
     }
+
+    // Calculate scale factor (avoid division by zero)
+    float scale = (max_mag > 0.0f) ? (65535.0f / max_mag) : 1.0f;
+
+    // Send frame: # marker, max magnitude, then comma-separated uint16 values
+    printf("#%.2f", max_mag);
+    for (int i = 0; i < NUM_BINS; i++) {
+        uint16_t val = (uint16_t)(magnitudes[i] * scale);
+        printf(",%u", val);
+    }
+    printf("\n");
 }
 
 void initADS(void)
