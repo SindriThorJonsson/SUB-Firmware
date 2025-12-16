@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <string.h>
+#include <math.h>
 #include "driver/spi_master.h"
 #include "driver/gptimer.h"
 #include "driver/gpio.h"
@@ -18,7 +19,7 @@
 #define PIN_NUM_RST_T 14
 #define SPI_HOST     SPI2_HOST  // use VSPI to keep HSPI free and avoid Wi-Fi sharing
 
-#define POOL_SIZE    8192
+#define POOL_SIZE    4096
 #define PERIOD_US    20
 #define PAUSE_US     500000
 #define TIMER_RES_HZ 20000000  // 20 MHz (XTAL/2) -> 50 ns ticks; divider must be >= 2 on ESP32-P4
@@ -26,11 +27,17 @@
 
 static const char *TAG = "SPI_DMA";
 
+#define SAMPLE_RATE   50000.0f
+#define FREQ_RES      (SAMPLE_RATE / POOL_SIZE)  // ~12.2 Hz per bin
+#define MAX_FREQ_HZ   10000
+#define NUM_BINS      ((int)(MAX_FREQ_HZ / FREQ_RES))  // bins for 0-10kHz
+
 static spi_device_handle_t spi;
-//static DMA_ATTR uint8_t pool[POOL_SIZE];
 static DMA_ATTR uint16_t top_pool[POOL_SIZE];
 static DMA_ATTR uint16_t bot_pool[POOL_SIZE];
-float fft_input[POOL_SIZE * 2];
+static float fft_input[POOL_SIZE * 2];
+static float window[POOL_SIZE];
+static float magnitudes[POOL_SIZE / 2];
 
 static uint8_t rx_buf[8];  // keep out of PSRAM and reuse to avoid stack churn
 static size_t pool_pos = 0;
@@ -107,10 +114,6 @@ static void IRAM_ATTR spi_task(void *arg)
         if (paused) {
             ESP_ERROR_CHECK(gptimer_stop(gptimer));
             ESP_ERROR_CHECK(gptimer_set_raw_count(gptimer, 0));
-            for (int i = 0; i < POOL_SIZE; i++) {
-                fft_input[i * 2] = (float)((int16_t)(top_pool[i] ^ 0x8000));
-                fft_input[i * 2 + 1] = 0.0f;
-            }
             vTaskSuspend(NULL);  // stop after filling pool once
         } else {
             // Busy-wait on the hardware timer to align start-to-start at 20 us
@@ -122,11 +125,33 @@ static void IRAM_ATTR spi_task(void *arg)
     }
 }
 
-// Dump the captured pool as rows of raw_daisy structs: top,top_tail,bot,bot_tail
-static void dump_pool_csv(void)
+static void process_fft(void)
 {
-    for (size_t i = 0; i < POOL_SIZE; i+=2) {
-        printf("%.4f\n", fft_input[i]);
+    // Apply window and convert to float
+    for (int i = 0; i < POOL_SIZE; i++) {
+        fft_input[i * 2] = (float)((int16_t)(top_pool[i] ^ 0x8000)) * window[i];
+        fft_input[i * 2 + 1] = 0.0f;
+    }
+
+    // Run FFT in-place
+    dsps_fft2r_fc32(fft_input, POOL_SIZE);
+    dsps_bit_rev_fc32(fft_input, POOL_SIZE);
+
+    // Calculate magnitudes (only positive frequencies)
+    for (int i = 0; i < POOL_SIZE / 2; i++) {
+        float real = fft_input[i * 2];
+        float imag = fft_input[i * 2 + 1];
+        magnitudes[i] = sqrtf(real * real + imag * imag);
+    }
+}
+
+// Output FFT magnitude data for 0-10kHz range
+static void dump_fft_bins(void)
+{
+    printf("bin,freq_hz,magnitude\n");
+    for (int i = 0; i < NUM_BINS; i++) {
+        float freq = i * FREQ_RES;
+        printf("%d,%.1f,%.2f\n", i, freq, magnitudes[i]);
     }
 }
 
@@ -163,12 +188,27 @@ void app_main(void)
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "FFT init failed");
     }
+
+    // Initialize Hann window
+    dsps_wind_hann_f32(window, POOL_SIZE);
     // Run SPI loop on a dedicated core with high priority to minimize jitter
     xTaskCreatePinnedToCore(spi_task, "spi_task", 4096, NULL, configMAX_PRIORITIES - 1, &spi_task_handle, 1);
 
-    // Wait until capture completes, then dump the buffer once.
-    while (!capture_done) {
-        vTaskDelay(pdMS_TO_TICKS(1));
+    // Continuous capture loop
+    while (true) {
+        // Wait until capture completes
+        while (!capture_done) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+
+        process_fft();
+        dump_fft_bins();
+
+        // Reset for next capture
+        pool_pos = 0;
+        capture_done = false;
+        ESP_ERROR_CHECK(gptimer_set_raw_count(gptimer, 0));
+        ESP_ERROR_CHECK(gptimer_start(gptimer));
+        vTaskResume(spi_task_handle);
     }
-    dump_pool_csv();
 }
