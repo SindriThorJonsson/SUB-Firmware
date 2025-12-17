@@ -11,12 +11,29 @@
 #include "freertos/task.h"
 #include "esp_dsp.h"
 
+// Ethernet and UDP
+#include "esp_eth.h"
+#include "esp_netif.h"
+#include "esp_event.h"
+#include "lwip/sockets.h"
+#include "freertos/event_groups.h"
+
 #define PIN_NUM_CS_T  54
 #define PIN_NUM_CS_B  19
 #define PIN_NUM_MISO  18
 #define PIN_NUM_MOSI  17
 #define PIN_NUM_CLK   16
 #define PIN_NUM_RST_T 14
+
+#define PIN_NUM_LED3 20
+#define PIN_NUM_LED4 21
+#define PIN_NUM_LED5 22
+#define PIN_NUM_LED6 26
+
+#define PIN_NUM_LED7 27
+#define PIN_NUM_LED8 32
+#define PIN_NUM_LED9 33
+
 #define SPI_HOST     SPI2_HOST  // use VSPI to keep HSPI free and avoid Wi-Fi sharing
 
 #define POOL_SIZE    4096
@@ -29,8 +46,17 @@ static const char *TAG = "SPI_DMA";
 
 #define SAMPLE_RATE   50000.0f
 #define FREQ_RES      (SAMPLE_RATE / POOL_SIZE)  // ~12.2 Hz per bin
-#define MAX_FREQ_HZ   10000
+#define MAX_FREQ_HZ   8500
 #define NUM_BINS      ((int)(MAX_FREQ_HZ / FREQ_RES))  // bins for 0-10kHz
+
+// UDP configuration
+#define UDP_TARGET_IP   "192.168.1.100"
+#define UDP_TARGET_PORT 5005
+#define UDP_PACKET_SIZE (4 + 4 + NUM_BINS * 2)  // sync + max_mag + magnitudes
+
+// Ethernet event bits
+#define ETH_CONNECTED_BIT BIT0
+static EventGroupHandle_t eth_event_group;
 
 static spi_device_handle_t spi;
 static DMA_ATTR uint16_t top_pool[POOL_SIZE];
@@ -38,6 +64,11 @@ static DMA_ATTR uint16_t bot_pool[POOL_SIZE];
 static float fft_input[POOL_SIZE * 2];
 static float window[POOL_SIZE];
 static float magnitudes[POOL_SIZE / 2];
+
+// UDP socket and packet buffer
+static int udp_sock = -1;
+static struct sockaddr_in dest_addr;
+static uint8_t udp_packet[UDP_PACKET_SIZE];
 
 static uint8_t rx_buf[8];  // keep out of PSRAM and reuse to avoid stack churn
 static size_t pool_pos = 0;
@@ -51,6 +82,73 @@ static spi_transaction_t trans = {
     .tx_buffer = tx_buf,
 };
 
+// Ethernet event handler
+static void eth_event_handler(void *arg, esp_event_base_t event_base,
+                              int32_t event_id, void *event_data)
+{
+    if (event_base == ETH_EVENT) {
+        if (event_id == ETHERNET_EVENT_CONNECTED) {
+            ESP_LOGI(TAG, "Ethernet connected");
+        } else if (event_id == ETHERNET_EVENT_DISCONNECTED) {
+            ESP_LOGI(TAG, "Ethernet disconnected");
+            xEventGroupClearBits(eth_event_group, ETH_CONNECTED_BIT);
+        }
+    } else if (event_base == IP_EVENT) {
+        if (event_id == IP_EVENT_ETH_GOT_IP) {
+            ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+            ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+            xEventGroupSetBits(eth_event_group, ETH_CONNECTED_BIT);
+        }
+    }
+}
+
+static void ethernet_init(void)
+{
+    eth_event_group = xEventGroupCreate();
+
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    esp_netif_config_t netif_cfg = ESP_NETIF_DEFAULT_ETH();
+    esp_netif_t *eth_netif = esp_netif_new(&netif_cfg);
+
+    eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
+    eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
+
+    // ESP32-P4 internal Ethernet MAC
+    eth_esp32_emac_config_t esp32_emac_config = ETH_ESP32_EMAC_DEFAULT_CONFIG();
+    esp_eth_mac_t *mac = esp_eth_mac_new_esp32(&esp32_emac_config, &mac_config);
+
+    // Use IP101 PHY (common on ESP32-P4 boards) - adjust if your board uses a different PHY
+    esp_eth_phy_t *phy = esp_eth_phy_new_ip101(&phy_config);
+
+    esp_eth_config_t eth_config = ETH_DEFAULT_CONFIG(mac, phy);
+    esp_eth_handle_t eth_handle = NULL;
+    ESP_ERROR_CHECK(esp_eth_driver_install(&eth_config, &eth_handle));
+    ESP_ERROR_CHECK(esp_netif_attach(eth_netif, esp_eth_new_netif_glue(eth_handle)));
+
+    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, &eth_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &eth_event_handler, NULL));
+
+    ESP_ERROR_CHECK(esp_eth_start(eth_handle));
+
+    ESP_LOGE(TAG, "Waiting for Ethernet connection...");
+    xEventGroupWaitBits(eth_event_group, ETH_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+}
+
+static void udp_init(void)
+{
+    dest_addr.sin_addr.s_addr = inet_addr(UDP_TARGET_IP);
+    dest_addr.sin_family = AF_INET;
+    dest_addr.sin_port = htons(UDP_TARGET_PORT);
+
+    udp_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (udp_sock < 0) {
+        ESP_LOGE(TAG, "Failed to create UDP socket");
+        return;
+    }
+    ESP_LOGI(TAG, "UDP socket created, target %s:%d", UDP_TARGET_IP, UDP_TARGET_PORT);
+}
 
 static void spi_init(void)
 {
@@ -104,29 +202,9 @@ static inline uint64_t IRAM_ATTR gptimer_now_ticks(void)
     return now;
 }
 
-static void IRAM_ATTR spi_task(void *arg)
-{
-    const uint64_t period_ticks = PERIOD_US * (TIMER_RES_HZ / 1000000);
-    uint64_t next_tick = gptimer_now_ticks() + period_ticks;
-
-    while (true) {
-        bool paused = spi_read_dma();
-        if (paused) {
-            ESP_ERROR_CHECK(gptimer_stop(gptimer));
-            ESP_ERROR_CHECK(gptimer_set_raw_count(gptimer, 0));
-            vTaskSuspend(NULL);  // stop after filling pool once
-        } else {
-            // Busy-wait on the hardware timer to align start-to-start at 20 us
-            while ((int64_t)(next_tick - gptimer_now_ticks()) > 0) {
-                // tight loop; keep the core dedicated to SPI timing
-            }
-            next_tick += period_ticks;
-        }
-    }
-}
-
 static void process_fft(void)
 {
+    gpio_set_level(PIN_NUM_LED5, 1);
     // Apply window and convert to float
     for (int i = 0; i < POOL_SIZE; i++) {
         fft_input[i * 2] = (float)((int16_t)(top_pool[i] ^ 0x8000)) * window[i];
@@ -143,12 +221,18 @@ static void process_fft(void)
         float imag = fft_input[i * 2 + 1];
         magnitudes[i] = sqrtf(real * real + imag * imag);
     }
+    gpio_set_level(PIN_NUM_LED5, 0);
 }
 
-// Output FFT magnitude data as compact text
-// Format: #max_mag,mag0,mag1,mag2,...\n (magnitudes as uint16 scaled 0-65535)
-static void dump_fft_bins(void)
+// Send FFT magnitude data via UDP as binary
+// Format: [sync: 4 bytes 0xFF] [max_mag: 4 bytes float] [magnitudes: NUM_BINS x 2 bytes uint16]
+static void send_fft_udp(void)
 {
+    gpio_set_level(PIN_NUM_LED4, 1);
+    if (udp_sock < 0) {
+        return;  // Socket not ready
+    }
+
     // Find max magnitude for scaling
     float max_mag = 0.0f;
     for (int i = 0; i < NUM_BINS; i++) {
@@ -160,13 +244,77 @@ static void dump_fft_bins(void)
     // Calculate scale factor (avoid division by zero)
     float scale = (max_mag > 0.0f) ? (65535.0f / max_mag) : 1.0f;
 
-    // Send frame: # marker, max magnitude, then comma-separated uint16 values
-    printf("#%.2f", max_mag);
+    // Build UDP packet
+    uint8_t *ptr = udp_packet;
+
+    // Sync marker (4 bytes of 0xFF)
+    ptr[0] = 0xFF;
+    ptr[1] = 0xFF;
+    ptr[2] = 0xFF;
+    ptr[3] = 0xFF;
+    ptr += 4;
+
+    // Max magnitude (float, little-endian)
+    memcpy(ptr, &max_mag, sizeof(float));
+    ptr += sizeof(float);
+
+    // Scaled magnitudes (uint16, little-endian)
     for (int i = 0; i < NUM_BINS; i++) {
         uint16_t val = (uint16_t)(magnitudes[i] * scale);
-        printf(",%u", val);
+        ptr[0] = val & 0xFF;         // Low byte
+        ptr[1] = (val >> 8) & 0xFF;  // High byte
+        ptr += 2;
     }
-    printf("\n");
+
+    // Send UDP packet
+    int err = sendto(udp_sock, udp_packet, UDP_PACKET_SIZE, 0,
+                     (struct sockaddr *)&dest_addr, sizeof(dest_addr));
+    if (err < 0) {
+        ESP_LOGE(TAG, "UDP send failed: errno %d", errno);
+    }
+    gpio_set_level(PIN_NUM_LED4, 0);
+}
+
+static void IRAM_ATTR spi_task(void *arg)
+{
+    const uint64_t period_ticks = PERIOD_US * (TIMER_RES_HZ / 1000000);
+    uint64_t next_tick = gptimer_now_ticks() + period_ticks;
+
+    while (true) {
+
+        bool paused = spi_read_dma();
+        if (paused) {
+            ESP_ERROR_CHECK(gptimer_stop(gptimer));
+            ESP_ERROR_CHECK(gptimer_set_raw_count(gptimer, 0));
+            process_fft();
+            send_fft_udp();
+            // Reset for next capture
+            pool_pos = 0;
+            ESP_ERROR_CHECK(gptimer_set_raw_count(gptimer, 0));
+            ESP_ERROR_CHECK(gptimer_start(gptimer));
+            // Re-anchor the next tick to the freshly reset timer so the schedule does not drift
+            next_tick = gptimer_now_ticks() + period_ticks;
+        }
+        // Busy-wait on the hardware timer to align start-to-start at 20 us
+        while ((int64_t)(next_tick - gptimer_now_ticks()) > 0) {
+            // tight loop; keep the core dedicated to SPI timing
+        }
+        next_tick += period_ticks;
+    }
+}
+
+
+void initPins(void)
+{
+    esp_err_t ret;
+    /* LEDS */
+    gpio_config_t led_conf = {0};
+    led_conf.pin_bit_mask = (1ULL << PIN_NUM_LED3 | 1ULL << PIN_NUM_LED4 | 1ULL << PIN_NUM_LED5 | 1ULL << PIN_NUM_LED6 | 1ULL << PIN_NUM_LED7 | 1ULL << PIN_NUM_LED8 | 1ULL << PIN_NUM_LED9);
+    led_conf.mode = GPIO_MODE_OUTPUT;
+    led_conf.pull_up_en = GPIO_PULLUP_DISABLE;
+    led_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    led_conf.intr_type = GPIO_INTR_DISABLE;
+    ret = gpio_config(&led_conf);
 }
 
 void initADS(void)
@@ -185,6 +333,28 @@ void initADS(void)
 
 void app_main(void)
 {
+    initPins();
+    gpio_set_level(PIN_NUM_LED3, 1);
+    gpio_set_level(PIN_NUM_LED4, 1);
+    gpio_set_level(PIN_NUM_LED5, 1);
+    gpio_set_level(PIN_NUM_LED6, 1);
+    gpio_set_level(PIN_NUM_LED7, 1);
+    gpio_set_level(PIN_NUM_LED8, 1);
+    gpio_set_level(PIN_NUM_LED9, 1);
+
+
+    // Initialize Ethernet and UDP first
+    ethernet_init();
+    gpio_set_level(PIN_NUM_LED3, 0);
+    udp_init();
+
+    gpio_set_level(PIN_NUM_LED4, 0);
+    gpio_set_level(PIN_NUM_LED5, 0);
+    gpio_set_level(PIN_NUM_LED6, 0);
+    gpio_set_level(PIN_NUM_LED7, 0);
+    gpio_set_level(PIN_NUM_LED8, 0);
+    gpio_set_level(PIN_NUM_LED9, 0);
+
     spi_init();
     initADS();
     gptimer_config_t timer_config = {
@@ -207,22 +377,4 @@ void app_main(void)
     dsps_wind_hann_f32(window, POOL_SIZE);
     // Run SPI loop on a dedicated core with high priority to minimize jitter
     xTaskCreatePinnedToCore(spi_task, "spi_task", 4096, NULL, configMAX_PRIORITIES - 1, &spi_task_handle, 1);
-
-    // Continuous capture loop
-    while (true) {
-        // Wait until capture completes
-        while (!capture_done) {
-            vTaskDelay(pdMS_TO_TICKS(1));
-        }
-
-        process_fft();
-        dump_fft_bins();
-
-        // Reset for next capture
-        pool_pos = 0;
-        capture_done = false;
-        ESP_ERROR_CHECK(gptimer_set_raw_count(gptimer, 0));
-        ESP_ERROR_CHECK(gptimer_start(gptimer));
-        vTaskResume(spi_task_handle);
-    }
 }
