@@ -131,6 +131,9 @@ static spi_transaction_t trans = {
     .tx_buffer = tx_buf,
 };
 
+// Spinlock for critical timing section
+static portMUX_TYPE timing_mux = portMUX_INITIALIZER_UNLOCKED;
+
 // Ethernet event handler
 static void eth_event_handler(void *arg, esp_event_base_t event_base,
                               int32_t event_id, void *event_data)
@@ -430,9 +433,6 @@ static void send_fft_udp(void)
     gpio_set_level(PIN_NUM_LED4, 0);
 }
 
-// Spinlock for critical timing section
-static portMUX_TYPE timing_mux = portMUX_INITIALIZER_UNLOCKED;
-
 static void IRAM_ATTR spi_task(void *arg)
 {
     const uint64_t period_ticks = PERIOD_US * (TIMER_RES_HZ / 1000000);
@@ -448,26 +448,26 @@ static void IRAM_ATTR spi_task(void *arg)
         }
 
         // Perform SPI read immediately after timing point
-        bool paused = spi_read_dma();
+        bool buffer_full = spi_read_dma();
         next_tick += period_ticks;
 
         portEXIT_CRITICAL(&timing_mux);
 
-        if (paused) {
-            ESP_ERROR_CHECK(gptimer_stop(gptimer));
-            ESP_ERROR_CHECK(gptimer_set_raw_count(gptimer, 0));
+        if (buffer_full) {
+            // Process FFT and send UDP (non-time-critical)
             process_fft();
             send_fft_udp();
+
             if (gpio_get_level(23) == 1) {
                 gpio_set_level(PIN_NUM_LED6, 1);
             } else {
                 gpio_set_level(PIN_NUM_LED6, 0);
             }
+
             // Reset for next capture
             pool_pos = 0;
-            ESP_ERROR_CHECK(gptimer_set_raw_count(gptimer, 0));
-            ESP_ERROR_CHECK(gptimer_start(gptimer));
-            // Re-anchor the next tick to the freshly reset timer so the schedule does not drift
+
+            // Re-sync timing after processing pause
             next_tick = gptimer_now_ticks() + period_ticks;
         }
     }
@@ -545,15 +545,17 @@ void app_main(void)
 
     spi_init();
     initADS();
+
+    // Configure free-running timer for busy-wait timing
     gptimer_config_t timer_config = {
         .clk_src = GPTIMER_CLK_SRC_XTAL,
         .direction = GPTIMER_COUNT_UP,
         .resolution_hz = TIMER_RES_HZ,
     };
     ESP_ERROR_CHECK(gptimer_new_timer(&timer_config, &gptimer));
-
     ESP_ERROR_CHECK(gptimer_enable(gptimer));
-    ESP_ERROR_CHECK(gptimer_start(gptimer));  // free-run; we poll for timing
+    ESP_ERROR_CHECK(gptimer_start(gptimer));
+    ESP_LOGI(TAG, "Timer started (free-running at %d Hz)", TIMER_RES_HZ);
 
     // Initialize FFT tables (call once at startup)
     esp_err_t ret = dsps_fft2r_init_fc32(NULL, POOL_SIZE);
