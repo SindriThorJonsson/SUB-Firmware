@@ -42,17 +42,65 @@
 #define TIMER_RES_HZ 20000000  // 20 MHz (XTAL/2) -> 50 ns ticks; divider must be >= 2 on ESP32-P4
 #define USE_DMA      0         // set to 1 to test DMA; 0 keeps CPU-driven (faster for tiny xfers)
 
+
 static const char *TAG = "SPI_DMA";
 
 #define SAMPLE_RATE   50000.0f
 #define FREQ_RES      (SAMPLE_RATE / POOL_SIZE)  // ~12.2 Hz per bin
 #define MAX_FREQ_HZ   8500
-#define NUM_BINS      ((int)(MAX_FREQ_HZ / FREQ_RES))  // bins for 0-10kHz
+#define NUM_BINS      ((int)(MAX_FREQ_HZ / FREQ_RES))  // bins for 0-8.5kHz
+
+// =============================================================================
+// ADS8689 FSR (Full Scale Range) Configuration
+// Register 0x14, VREF = 4.096V
+// =============================================================================
+typedef enum {
+    FSR_PM_12V288 = 0x00,  // ±3.0 × VREF = ±12.288V
+    FSR_PM_10V24  = 0x01,  // ±2.5 × VREF = ±10.24V
+    FSR_PM_6V144  = 0x02,  // ±1.5 × VREF = ±6.144V
+    FSR_PM_5V12   = 0x03,  // ±1.25 × VREF = ±5.12V
+    FSR_PM_2V56   = 0x04,  // ±0.625 × VREF = ±2.56V
+    FSR_COUNT     = 5
+} ads8689_fsr_t;
+
+// FSR voltage lookup table (± voltage for each range)
+static const float FSR_VOLTAGE[FSR_COUNT] = {
+    12.288f,  // FSR_PM_12V288
+    10.24f,   // FSR_PM_10V24
+    6.144f,   // FSR_PM_6V144
+    5.12f,    // FSR_PM_5V12
+    2.56f     // FSR_PM_2V56
+};
+
+// FSR names for logging
+static const char *FSR_NAMES[FSR_COUNT] = {
+    "±12.288V", "±10.24V", "±6.144V", "±5.12V", "±2.56V"
+};
+
+// Current FSR setting
+static ads8689_fsr_t current_fsr = FSR_PM_12V288;
+
+// Auto-range thresholds (percentage of full scale Vpp)
+#define FSR_UPSCALE_THRESH   0.90f   // Switch to larger range if Vpp > 90%
+#define FSR_DOWNSCALE_THRESH 0.40f   // Switch to smaller range if Vpp < 40%
+#define FSR_HYSTERESIS_COUNT 3       // Require N consecutive frames before switching
+
+static int fsr_switch_counter = 0;
+static ads8689_fsr_t fsr_pending = FSR_PM_12V288;
+
+// Voltage scaling (dynamic, depends on current FSR)
+#define ADC_COUNTS        32768.0f
+#define FFT_WINDOW_CORR   2.0f
+#define FFT_SINGLE_SIDED  2.0f
+#define FFT_SCALE         (FFT_SINGLE_SIDED * FFT_WINDOW_CORR / POOL_SIZE)
+
+static float volts_per_count = 12.288f / 32768.0f;
+static float mag_to_vpeak = FFT_SCALE * (12.288f / 32768.0f);
 
 // UDP configuration
 #define UDP_TARGET_IP   "192.168.1.100"
 #define UDP_TARGET_PORT 5005
-#define UDP_PACKET_SIZE (4 + 4 + NUM_BINS * 2)  // sync + max_mag + magnitudes
+#define UDP_PACKET_SIZE (4 + 4 + 4 + 4 + NUM_BINS * 2)  // sync + max_mag + vpp + fsr_voltage + magnitudes
 
 // Ethernet event bits
 #define ETH_CONNECTED_BIT BIT0
@@ -64,6 +112,7 @@ static DMA_ATTR uint16_t bot_pool[POOL_SIZE];
 static float fft_input[POOL_SIZE * 2];
 static float window[POOL_SIZE];
 static float magnitudes[POOL_SIZE / 2];
+static float measured_vpp = 0.0f;  // Peak-to-peak voltage from ADC samples
 
 // UDP socket and packet buffer
 static int udp_sock = -1;
@@ -173,6 +222,88 @@ static void spi_init(void)
     ESP_ERROR_CHECK(spi_bus_add_device(SPI_HOST, &devcfg, &spi));
 }
 
+// =============================================================================
+// ADS8689 FSR Control Functions
+// =============================================================================
+
+// Update voltage scaling factors when FSR changes
+static void update_voltage_scaling(void)
+{
+    float fsr_v = FSR_VOLTAGE[current_fsr];
+    volts_per_count = fsr_v / ADC_COUNTS;
+    mag_to_vpeak = FFT_SCALE * volts_per_count;
+}
+
+// Set FSR on both daisy-chained ADS8689 devices
+// Command format: 0xD0 (write) | 0x14 (range reg) | 0x00 | range_code
+static void ads8689_set_fsr(ads8689_fsr_t fsr)
+{
+    if (fsr >= FSR_COUNT) return;
+
+    uint8_t tx_data[8] = {
+        0xD0, 0x14, 0x00, (uint8_t)fsr,  // First ADC
+        0xD0, 0x14, 0x00, (uint8_t)fsr   // Second ADC (daisy-chained)
+    };
+    uint8_t rx_data[8] = {0};
+
+    spi_transaction_t fsr_trans = {
+        .length = 64,
+        .tx_buffer = tx_data,
+        .rx_buffer = rx_data,
+    };
+
+    esp_err_t ret = spi_device_polling_transmit(spi, &fsr_trans);
+    if (ret == ESP_OK) {
+        current_fsr = fsr;
+        update_voltage_scaling();
+        ESP_LOGI(TAG, "FSR changed to %s", FSR_NAMES[fsr]);
+    } else {
+        ESP_LOGE(TAG, "FSR change failed: %s", esp_err_to_name(ret));
+    }
+}
+
+// Auto-range based on measured Vpp
+// Returns true if FSR was changed
+static bool auto_range_fsr(float vpp)
+{
+    float current_full_scale_vpp = FSR_VOLTAGE[current_fsr] * 2.0f;  // ± to peak-to-peak
+    float utilization = vpp / current_full_scale_vpp;
+
+    ads8689_fsr_t desired_fsr = current_fsr;
+
+    // Check if we need to upscale (signal too large)
+    if (utilization > FSR_UPSCALE_THRESH && current_fsr > FSR_PM_12V288) {
+        desired_fsr = (ads8689_fsr_t)(current_fsr - 1);  // Move to larger range
+    }
+    // Check if we can downscale (signal small, can increase resolution)
+    else if (utilization < FSR_DOWNSCALE_THRESH && current_fsr < FSR_PM_2V56) {
+        // Check if signal will fit in next smaller range
+        float next_full_scale_vpp = FSR_VOLTAGE[current_fsr + 1] * 2.0f;
+        if (vpp < next_full_scale_vpp * FSR_UPSCALE_THRESH) {
+            desired_fsr = (ads8689_fsr_t)(current_fsr + 1);  // Move to smaller range
+        }
+    }
+
+    // Hysteresis: only switch after N consecutive frames requesting same change
+    if (desired_fsr != current_fsr) {
+        if (desired_fsr == fsr_pending) {
+            fsr_switch_counter++;
+            if (fsr_switch_counter >= FSR_HYSTERESIS_COUNT) {
+                ads8689_set_fsr(desired_fsr);
+                fsr_switch_counter = 0;
+                return true;
+            }
+        } else {
+            fsr_pending = desired_fsr;
+            fsr_switch_counter = 1;
+        }
+    } else {
+        fsr_switch_counter = 0;
+    }
+
+    return false;
+}
+
 // Returns true if it paused because the pool was full.
 static bool IRAM_ATTR spi_read_dma(void)
 {
@@ -205,27 +336,42 @@ static inline uint64_t IRAM_ATTR gptimer_now_ticks(void)
 static void process_fft(void)
 {
     gpio_set_level(PIN_NUM_LED5, 1);
-    // Apply window and convert to float
+
+    // Find min/max ADC values for Vpp calculation
+    int16_t adc_min = 32767;
+    int16_t adc_max = -32768;
+
+    // Apply window and convert to float (still in ADC counts for FFT)
     for (int i = 0; i < POOL_SIZE; i++) {
-        fft_input[i * 2] = (float)((int16_t)(top_pool[i] ^ 0x8000)) * window[i];
+        int16_t sample = (int16_t)(top_pool[i] ^ 0x8000);  // Convert to signed
+        if (sample < adc_min) adc_min = sample;
+        if (sample > adc_max) adc_max = sample;
+        fft_input[i * 2] = (float)sample * window[i];
         fft_input[i * 2 + 1] = 0.0f;
     }
+
+    // Calculate peak-to-peak voltage (using dynamic scaling)
+    measured_vpp = (float)(adc_max - adc_min) * volts_per_count;
+
+    // Auto-range FSR based on signal level
+    auto_range_fsr(measured_vpp);
 
     // Run FFT in-place
     dsps_fft2r_fc32(fft_input, POOL_SIZE);
     dsps_bit_rev_fc32(fft_input, POOL_SIZE);
 
-    // Calculate magnitudes (only positive frequencies)
+    // Calculate magnitudes in peak volts (Vpk)
+    // mag_to_vpeak accounts for: single-sided spectrum, Hann window, and V/count scaling
     for (int i = 0; i < POOL_SIZE / 2; i++) {
         float real = fft_input[i * 2];
         float imag = fft_input[i * 2 + 1];
-        magnitudes[i] = sqrtf(real * real + imag * imag);
+        magnitudes[i] = sqrtf(real * real + imag * imag) * mag_to_vpeak;
     }
     gpio_set_level(PIN_NUM_LED5, 0);
 }
 
 // Send FFT magnitude data via UDP as binary
-// Format: [sync: 4 bytes 0xFF] [max_mag: 4 bytes float] [magnitudes: NUM_BINS x 2 bytes uint16]
+// Format: [sync: 4B] [max_mag: 4B float] [vpp: 4B float] [fsr_v: 4B float] [magnitudes: NUM_BINS x 2B uint16]
 static void send_fft_udp(void)
 {
     gpio_set_level(PIN_NUM_LED4, 1);
@@ -258,6 +404,15 @@ static void send_fft_udp(void)
     memcpy(ptr, &max_mag, sizeof(float));
     ptr += sizeof(float);
 
+    // Peak-to-peak voltage (float, little-endian)
+    memcpy(ptr, &measured_vpp, sizeof(float));
+    ptr += sizeof(float);
+
+    // Current FSR voltage (float, little-endian) - ± voltage of current range
+    float fsr_v = FSR_VOLTAGE[current_fsr];
+    memcpy(ptr, &fsr_v, sizeof(float));
+    ptr += sizeof(float);
+
     // Scaled magnitudes (uint16, little-endian)
     for (int i = 0; i < NUM_BINS; i++) {
         uint16_t val = (uint16_t)(magnitudes[i] * scale);
@@ -275,19 +430,39 @@ static void send_fft_udp(void)
     gpio_set_level(PIN_NUM_LED4, 0);
 }
 
+// Spinlock for critical timing section
+static portMUX_TYPE timing_mux = portMUX_INITIALIZER_UNLOCKED;
+
 static void IRAM_ATTR spi_task(void *arg)
 {
     const uint64_t period_ticks = PERIOD_US * (TIMER_RES_HZ / 1000000);
     uint64_t next_tick = gptimer_now_ticks() + period_ticks;
 
     while (true) {
+        // Disable interrupts during timing-critical SPI read
+        portENTER_CRITICAL(&timing_mux);
 
+        // Busy-wait on the hardware timer to align start-to-start at 20 us
+        while ((int64_t)(next_tick - gptimer_now_ticks()) > 0) {
+            // tight loop
+        }
+
+        // Perform SPI read immediately after timing point
         bool paused = spi_read_dma();
+        next_tick += period_ticks;
+
+        portEXIT_CRITICAL(&timing_mux);
+
         if (paused) {
             ESP_ERROR_CHECK(gptimer_stop(gptimer));
             ESP_ERROR_CHECK(gptimer_set_raw_count(gptimer, 0));
             process_fft();
             send_fft_udp();
+            if (gpio_get_level(23) == 1) {
+                gpio_set_level(PIN_NUM_LED6, 1);
+            } else {
+                gpio_set_level(PIN_NUM_LED6, 0);
+            }
             // Reset for next capture
             pool_pos = 0;
             ESP_ERROR_CHECK(gptimer_set_raw_count(gptimer, 0));
@@ -295,11 +470,6 @@ static void IRAM_ATTR spi_task(void *arg)
             // Re-anchor the next tick to the freshly reset timer so the schedule does not drift
             next_tick = gptimer_now_ticks() + period_ticks;
         }
-        // Busy-wait on the hardware timer to align start-to-start at 20 us
-        while ((int64_t)(next_tick - gptimer_now_ticks()) > 0) {
-            // tight loop; keep the core dedicated to SPI timing
-        }
-        next_tick += period_ticks;
     }
 }
 
@@ -315,6 +485,15 @@ void initPins(void)
     led_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
     led_conf.intr_type = GPIO_INTR_DISABLE;
     ret = gpio_config(&led_conf);
+
+    /* INPUTS */
+    gpio_config_t input_conf = {0};
+    input_conf.pin_bit_mask = (1ULL << 23);
+    input_conf.mode = GPIO_MODE_INPUT;
+    input_conf.pull_up_en = GPIO_PULLUP_DISABLE;
+    input_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    input_conf.intr_type = GPIO_INTR_DISABLE;
+    ret = gpio_config(&input_conf);
 }
 
 void initADS(void)
@@ -327,9 +506,18 @@ void initADS(void)
     io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
     io_conf.intr_type = GPIO_INTR_DISABLE;
     esp_err_t ret = gpio_config(&io_conf);
+
+    // Reset the ADS8689 devices
+    gpio_set_level(PIN_NUM_RST_T, 0);
+    vTaskDelay(pdMS_TO_TICKS(1));
     gpio_set_level(PIN_NUM_RST_T, 1);
     vTaskDelay(pdMS_TO_TICKS(10));
+
+    // Set initial FSR (start with largest range for safety)
+    ads8689_set_fsr(FSR_PM_12V288);
+    ESP_LOGI(TAG, "ADS8689 initialized with FSR %s", FSR_NAMES[current_fsr]);
 }
+
 
 void app_main(void)
 {
