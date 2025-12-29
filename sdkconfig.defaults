@@ -2,4 +2,16 @@
 # Espressif IoT Development Framework (ESP-IDF) 5.5.1 Project Minimal Configuration
 #
 CONFIG_IDF_TARGET="esp32p4"
+
+# Disable task watchdog (interferes with tight timing loops)
 CONFIG_ESP_TASK_WDT_EN=n
+
+# Performance optimization (critical for timing accuracy)
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# SPI master ISR in IRAM (reduces flash access during SPI)
+CONFIG_SPI_MASTER_ISR_IN_IRAM=y
+CONFIG_SPI_MASTER_IN_IRAM=y
+
+# Increase interrupt watchdog timeout
+CONFIG_ESP_INT_WDT_TIMEOUT_MS=800

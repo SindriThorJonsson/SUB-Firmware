@@ -1,0 +1,39 @@
+#ifndef NETWORK_H
+#define NETWORK_H
+
+#include <stdint.h>
+
+// =============================================================================
+// Configuration
+// =============================================================================
+#define UDP_TARGET_IP   "192.168.1.100"
+#define UDP_TARGET_PORT 5005
+
+// =============================================================================
+// Public API
+// =============================================================================
+
+/**
+ * Initialize Ethernet interface and wait for connection
+ * Blocks until IP address is obtained
+ */
+void network_init(void);
+
+/**
+ * Initialize UDP socket for FFT data transmission
+ */
+void network_udp_init(void);
+
+/**
+ * Send FFT magnitude data via UDP
+ *
+ * @param magnitudes Array of FFT magnitude values (Vpk)
+ * @param num_bins Number of FFT bins to send
+ * @param max_mag Maximum magnitude value (for scaling)
+ * @param vpp Peak-to-peak voltage measurement
+ * @param fsr_voltage Current FSR voltage setting
+ */
+void network_send_fft(const float *magnitudes, int num_bins,
+                      float max_mag, float vpp, float fsr_voltage);
+
+#endif // NETWORK_H

@@ -1,0 +1,28 @@
+ESP32-P4-ETH
+2x ADS8681W in daisy chain mode (T-Indicates the top one; B-Indicates the bot one)
+
+####### LEDs ########
+LED3 = gpio 20
+LED4 = gpio 21
+LED5 = gpio 22
+LED6 = gpio 26
+
+LED7 = gpio 27
+LED8 = gpio 32
+LED9 = gpio 33
+
+####### ADC's ########
+SCLK        = gpio 16
+CONVST/CS-T = gpio 54
+CONVST/CS-B = gpio 19
+SDO-B       = gpio 18
+SDI-T       = gpio 17
+ALARM/SDO-T = gpio 15
+ALARM/SDO-B = gpio 5
+RST-T       = gpio 14
+RST-B       = gpio 4
+RVS ADC-T   = gpio 6
+RVS ADC_B   = gpio 3
+
+####### Misc ########
+LEAK_SENSE = gpio 23 (unused for now)
