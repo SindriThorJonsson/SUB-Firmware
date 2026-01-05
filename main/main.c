@@ -52,6 +52,7 @@ static float fft_input[POOL_SIZE * 2];
 static float window[POOL_SIZE];
 static float magnitudes[POOL_SIZE / 2];
 static float measured_vpp = 0.0f;
+static float measured_vpp_2 = 0.0f;
 
 // =============================================================================
 // Timer Helper
@@ -87,8 +88,19 @@ static void process_fft(void)
         fft_input[i * 2 + 1] = 0.0f;
     }
 
-    // Calculate peak-to-peak voltage
+    // Calculate peak-to-peak voltage for ADC1
     measured_vpp = (float)(adc_max - adc_min) * volts_per_count;
+
+    // Calculate peak-to-peak voltage for ADC2 (bot_pool)
+    const uint16_t *samples_2 = ads8689_get_bot_pool();
+    int16_t adc_min_2 = 32767;
+    int16_t adc_max_2 = -32768;
+    for (int i = 0; i < POOL_SIZE; i++) {
+        int16_t sample = (int16_t)(samples_2[i] ^ 0x8000);
+        if (sample < adc_min_2) adc_min_2 = sample;
+        if (sample > adc_max_2) adc_max_2 = sample;
+    }
+    measured_vpp_2 = (float)(adc_max_2 - adc_min_2) * volts_per_count;
 
     // Auto-range FSR based on signal level
     ads8689_auto_range(measured_vpp);
@@ -123,7 +135,7 @@ static void send_fft_data(void)
     float fsr_v = ads8689_get_fsr_voltage(ads8689_get_fsr());
 
     // Send via UDP
-    network_send_fft(magnitudes, NUM_BINS, max_mag, measured_vpp, fsr_v);
+    network_send_fft(magnitudes, NUM_BINS, max_mag, measured_vpp, measured_vpp_2, fsr_v);
 
     gpio_set_level(PIN_NUM_LED4, 0);
 }

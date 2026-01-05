@@ -30,10 +30,11 @@ void network_udp_init(void);
  * @param magnitudes Array of FFT magnitude values (Vpk)
  * @param num_bins Number of FFT bins to send
  * @param max_mag Maximum magnitude value (for scaling)
- * @param vpp Peak-to-peak voltage measurement
+ * @param vpp Peak-to-peak voltage measurement (ADC1)
+ * @param vpp2 Peak-to-peak voltage measurement (ADC2)
  * @param fsr_voltage Current FSR voltage setting
  */
 void network_send_fft(const float *magnitudes, int num_bins,
-                      float max_mag, float vpp, float fsr_voltage);
+                      float max_mag, float vpp, float vpp2, float fsr_voltage);
 
 #endif // NETWORK_H

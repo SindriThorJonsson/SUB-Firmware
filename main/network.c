@@ -23,7 +23,7 @@ static int udp_sock = -1;
 static struct sockaddr_in dest_addr;
 
 // Packet buffer - sized for max expected packet
-// Format: sync(4) + max_mag(4) + vpp(4) + fsr_v(4) + magnitudes(NUM_BINS * 2)
+// Format: sync(4) + max_mag(4) + vpp1(4) + vpp2(4) + fsr_v(4) + magnitudes(NUM_BINS * 2)
 #define MAX_PACKET_SIZE 2048
 static uint8_t udp_packet[MAX_PACKET_SIZE];
 
@@ -103,7 +103,7 @@ void network_udp_init(void)
 }
 
 void network_send_fft(const float *magnitudes, int num_bins,
-                      float max_mag, float vpp, float fsr_voltage)
+                      float max_mag, float vpp, float vpp2, float fsr_voltage)
 {
     if (udp_sock < 0) {
         return;
@@ -126,8 +126,12 @@ void network_send_fft(const float *magnitudes, int num_bins,
     memcpy(ptr, &max_mag, sizeof(float));
     ptr += sizeof(float);
 
-    // Peak-to-peak voltage (float, little-endian)
+    // Peak-to-peak voltage ADC1 (float, little-endian)
     memcpy(ptr, &vpp, sizeof(float));
+    ptr += sizeof(float);
+
+    // Peak-to-peak voltage ADC2 (float, little-endian)
+    memcpy(ptr, &vpp2, sizeof(float));
     ptr += sizeof(float);
 
     // Current FSR voltage (float, little-endian)
@@ -143,7 +147,7 @@ void network_send_fft(const float *magnitudes, int num_bins,
     }
 
     // Calculate actual packet size
-    int packet_size = 4 + 4 + 4 + 4 + (num_bins * 2);
+    int packet_size = 4 + 4 + 4 + 4 + 4 + (num_bins * 2);
 
     // Send UDP packet
     int err = sendto(udp_sock, udp_packet, packet_size, 0,
