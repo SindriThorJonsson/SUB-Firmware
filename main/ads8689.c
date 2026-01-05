@@ -57,12 +57,18 @@ static DMA_ATTR uint16_t top_pool[ADS8689_POOL_SIZE];
 static DMA_ATTR uint16_t bot_pool[ADS8689_POOL_SIZE];
 static size_t pool_pos = 0;
 
-static ads8689_fsr_t current_fsr = FSR_PM_12V288;
-static float volts_per_count = 12.288f / 32768.0f;
+// Per-ADC FSR state
+static ads8689_fsr_t current_fsr_top = FSR_PM_12V288;
+static ads8689_fsr_t current_fsr_bot = FSR_PM_12V288;
+static float volts_per_count_top = 12.288f / 32768.0f;
+static float volts_per_count_bot = 12.288f / 32768.0f;
 static float mag_to_vpeak = FFT_SCALE * (12.288f / 32768.0f);
 
-static int fsr_switch_counter = 0;
-static ads8689_fsr_t fsr_pending = FSR_PM_12V288;
+// Per-ADC hysteresis state
+static int fsr_switch_counter_top = 0;
+static int fsr_switch_counter_bot = 0;
+static ads8689_fsr_t fsr_pending_top = FSR_PM_12V288;
+static ads8689_fsr_t fsr_pending_bot = FSR_PM_12V288;
 
 // SPI transaction buffers (keep out of stack)
 static uint8_t tx_buf[8] = {0};
@@ -77,11 +83,18 @@ static spi_transaction_t trans = {
 // Private Functions
 // =============================================================================
 
-static void update_voltage_scaling(void)
+static void update_voltage_scaling_top(void)
 {
-    float fsr_v = FSR_VOLTAGE[current_fsr];
-    volts_per_count = fsr_v / ADC_COUNTS;
-    mag_to_vpeak = FFT_SCALE * volts_per_count;
+    float fsr_v = FSR_VOLTAGE[current_fsr_top];
+    volts_per_count_top = fsr_v / ADC_COUNTS;
+    // FFT uses top ADC data, so mag_to_vpeak uses top scaling
+    mag_to_vpeak = FFT_SCALE * volts_per_count_top;
+}
+
+static void update_voltage_scaling_bot(void)
+{
+    float fsr_v = FSR_VOLTAGE[current_fsr_bot];
+    volts_per_count_bot = fsr_v / ADC_COUNTS;
 }
 
 static void spi_bus_init(void)
@@ -132,8 +145,9 @@ void ads8689_init(void)
 {
     spi_bus_init();
     hardware_reset();
-    ads8689_set_fsr(FSR_PM_12V288);
-    ESP_LOGI(TAG, "Initialized with FSR %s", FSR_NAMES[current_fsr]);
+    ads8689_set_fsr(FSR_PM_12V288);  // Sets both ADCs to same initial FSR
+    ESP_LOGI(TAG, "Initialized with FSR top=%s, bot=%s",
+             FSR_NAMES[current_fsr_top], FSR_NAMES[current_fsr_bot]);
 }
 
 bool IRAM_ATTR ads8689_read_sample(void)
@@ -177,8 +191,8 @@ void ads8689_set_fsr(ads8689_fsr_t fsr)
     if (fsr >= FSR_COUNT) return;
 
     uint8_t tx_data[8] = {
-        0xD0, 0x14, 0x00, (uint8_t)fsr,  // First ADC
-        0xD0, 0x14, 0x00, (uint8_t)fsr   // Second ADC (daisy-chained)
+        0xD0, 0x14, 0x00, (uint8_t)fsr,  // Top ADC (first in chain)
+        0xD0, 0x14, 0x00, (uint8_t)fsr   // Bot ADC (second in chain)
     };
     uint8_t rx_data[8] = {0};
 
@@ -190,17 +204,76 @@ void ads8689_set_fsr(ads8689_fsr_t fsr)
 
     esp_err_t ret = spi_device_polling_transmit(spi_handle, &fsr_trans);
     if (ret == ESP_OK) {
-        current_fsr = fsr;
-        update_voltage_scaling();
-        ESP_LOGI(TAG, "FSR changed to %s", FSR_NAMES[fsr]);
+        current_fsr_top = fsr;
+        current_fsr_bot = fsr;
+        update_voltage_scaling_top();
+        update_voltage_scaling_bot();
+        ESP_LOGI(TAG, "FSR changed to %s (both ADCs)", FSR_NAMES[fsr]);
     } else {
         ESP_LOGE(TAG, "FSR change failed: %s", esp_err_to_name(ret));
     }
 }
 
-ads8689_fsr_t ads8689_get_fsr(void)
+void ads8689_set_fsr_top(ads8689_fsr_t fsr)
 {
-    return current_fsr;
+    if (fsr >= FSR_COUNT) return;
+
+    uint8_t tx_data[8] = {
+        0xD0, 0x14, 0x00, (uint8_t)fsr,  // Top ADC: set FSR
+        0x00, 0x00, 0x00, 0x00           // Bot ADC: NOP
+    };
+    uint8_t rx_data[8] = {0};
+
+    spi_transaction_t fsr_trans = {
+        .length = 64,
+        .tx_buffer = tx_data,
+        .rx_buffer = rx_data,
+    };
+
+    esp_err_t ret = spi_device_polling_transmit(spi_handle, &fsr_trans);
+    if (ret == ESP_OK) {
+        current_fsr_top = fsr;
+        update_voltage_scaling_top();
+        ESP_LOGI(TAG, "Top ADC FSR changed to %s", FSR_NAMES[fsr]);
+    } else {
+        ESP_LOGE(TAG, "Top ADC FSR change failed: %s", esp_err_to_name(ret));
+    }
+}
+
+void ads8689_set_fsr_bot(ads8689_fsr_t fsr)
+{
+    if (fsr >= FSR_COUNT) return;
+
+    uint8_t tx_data[8] = {
+        0x00, 0x00, 0x00, 0x00,          // Top ADC: NOP
+        0xD0, 0x14, 0x00, (uint8_t)fsr   // Bot ADC: set FSR
+    };
+    uint8_t rx_data[8] = {0};
+
+    spi_transaction_t fsr_trans = {
+        .length = 64,
+        .tx_buffer = tx_data,
+        .rx_buffer = rx_data,
+    };
+
+    esp_err_t ret = spi_device_polling_transmit(spi_handle, &fsr_trans);
+    if (ret == ESP_OK) {
+        current_fsr_bot = fsr;
+        update_voltage_scaling_bot();
+        ESP_LOGI(TAG, "Bot ADC FSR changed to %s", FSR_NAMES[fsr]);
+    } else {
+        ESP_LOGE(TAG, "Bot ADC FSR change failed: %s", esp_err_to_name(ret));
+    }
+}
+
+ads8689_fsr_t ads8689_get_fsr_top(void)
+{
+    return current_fsr_top;
+}
+
+ads8689_fsr_t ads8689_get_fsr_bot(void)
+{
+    return current_fsr_bot;
 }
 
 float ads8689_get_fsr_voltage(ads8689_fsr_t fsr)
@@ -209,9 +282,14 @@ float ads8689_get_fsr_voltage(ads8689_fsr_t fsr)
     return FSR_VOLTAGE[fsr];
 }
 
-float ads8689_get_volts_per_count(void)
+float ads8689_get_volts_per_count_top(void)
 {
-    return volts_per_count;
+    return volts_per_count_top;
+}
+
+float ads8689_get_volts_per_count_bot(void)
+{
+    return volts_per_count_bot;
 }
 
 float ads8689_get_mag_to_vpeak(void)
@@ -219,40 +297,79 @@ float ads8689_get_mag_to_vpeak(void)
     return mag_to_vpeak;
 }
 
-bool ads8689_auto_range(float vpp)
+bool ads8689_auto_range_top(float vpp)
 {
-    float current_full_scale_vpp = FSR_VOLTAGE[current_fsr] * 2.0f;
+    float current_full_scale_vpp = FSR_VOLTAGE[current_fsr_top] * 2.0f;
     float utilization = vpp / current_full_scale_vpp;
 
-    ads8689_fsr_t desired_fsr = current_fsr;
+    ads8689_fsr_t desired_fsr = current_fsr_top;
 
     // Check if we need to upscale (signal too large)
-    if (utilization > FSR_UPSCALE_THRESH && current_fsr > FSR_PM_12V288) {
-        desired_fsr = (ads8689_fsr_t)(current_fsr - 1);
+    if (utilization > FSR_UPSCALE_THRESH && current_fsr_top > FSR_PM_12V288) {
+        desired_fsr = (ads8689_fsr_t)(current_fsr_top - 1);
     }
     // Check if we can downscale (signal small, can increase resolution)
-    else if (utilization < FSR_DOWNSCALE_THRESH && current_fsr < FSR_PM_2V56) {
-        float next_full_scale_vpp = FSR_VOLTAGE[current_fsr + 1] * 2.0f;
+    else if (utilization < FSR_DOWNSCALE_THRESH && current_fsr_top < FSR_PM_2V56) {
+        float next_full_scale_vpp = FSR_VOLTAGE[current_fsr_top + 1] * 2.0f;
         if (vpp < next_full_scale_vpp * FSR_UPSCALE_THRESH) {
-            desired_fsr = (ads8689_fsr_t)(current_fsr + 1);
+            desired_fsr = (ads8689_fsr_t)(current_fsr_top + 1);
         }
     }
 
     // Hysteresis: only switch after N consecutive frames requesting same change
-    if (desired_fsr != current_fsr) {
-        if (desired_fsr == fsr_pending) {
-            fsr_switch_counter++;
-            if (fsr_switch_counter >= FSR_HYSTERESIS_COUNT) {
-                ads8689_set_fsr(desired_fsr);
-                fsr_switch_counter = 0;
+    if (desired_fsr != current_fsr_top) {
+        if (desired_fsr == fsr_pending_top) {
+            fsr_switch_counter_top++;
+            if (fsr_switch_counter_top >= FSR_HYSTERESIS_COUNT) {
+                ads8689_set_fsr_top(desired_fsr);
+                fsr_switch_counter_top = 0;
                 return true;
             }
         } else {
-            fsr_pending = desired_fsr;
-            fsr_switch_counter = 1;
+            fsr_pending_top = desired_fsr;
+            fsr_switch_counter_top = 1;
         }
     } else {
-        fsr_switch_counter = 0;
+        fsr_switch_counter_top = 0;
+    }
+
+    return false;
+}
+
+bool ads8689_auto_range_bot(float vpp)
+{
+    float current_full_scale_vpp = FSR_VOLTAGE[current_fsr_bot] * 2.0f;
+    float utilization = vpp / current_full_scale_vpp;
+
+    ads8689_fsr_t desired_fsr = current_fsr_bot;
+
+    // Check if we need to upscale (signal too large)
+    if (utilization > FSR_UPSCALE_THRESH && current_fsr_bot > FSR_PM_12V288) {
+        desired_fsr = (ads8689_fsr_t)(current_fsr_bot - 1);
+    }
+    // Check if we can downscale (signal small, can increase resolution)
+    else if (utilization < FSR_DOWNSCALE_THRESH && current_fsr_bot < FSR_PM_2V56) {
+        float next_full_scale_vpp = FSR_VOLTAGE[current_fsr_bot + 1] * 2.0f;
+        if (vpp < next_full_scale_vpp * FSR_UPSCALE_THRESH) {
+            desired_fsr = (ads8689_fsr_t)(current_fsr_bot + 1);
+        }
+    }
+
+    // Hysteresis: only switch after N consecutive frames requesting same change
+    if (desired_fsr != current_fsr_bot) {
+        if (desired_fsr == fsr_pending_bot) {
+            fsr_switch_counter_bot++;
+            if (fsr_switch_counter_bot >= FSR_HYSTERESIS_COUNT) {
+                ads8689_set_fsr_bot(desired_fsr);
+                fsr_switch_counter_bot = 0;
+                return true;
+            }
+        } else {
+            fsr_pending_bot = desired_fsr;
+            fsr_switch_counter_bot = 1;
+        }
+    } else {
+        fsr_switch_counter_bot = 0;
     }
 
     return false;

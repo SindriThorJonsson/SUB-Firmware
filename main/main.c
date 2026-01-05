@@ -72,7 +72,8 @@ static void process_fft(void)
     gpio_set_level(PIN_NUM_LED5, 1);
 
     const uint16_t *samples = ads8689_get_top_pool();
-    float volts_per_count = ads8689_get_volts_per_count();
+    float volts_per_count_top = ads8689_get_volts_per_count_top();
+    float volts_per_count_bot = ads8689_get_volts_per_count_bot();
     float mag_to_vpeak = ads8689_get_mag_to_vpeak();
 
     // Find min/max ADC values for Vpp calculation
@@ -88,10 +89,10 @@ static void process_fft(void)
         fft_input[i * 2 + 1] = 0.0f;
     }
 
-    // Calculate peak-to-peak voltage for ADC1
-    measured_vpp = (float)(adc_max - adc_min) * volts_per_count;
+    // Calculate peak-to-peak voltage for ADC1 (using top ADC's scaling)
+    measured_vpp = (float)(adc_max - adc_min) * volts_per_count_top;
 
-    // Calculate peak-to-peak voltage for ADC2 (bot_pool)
+    // Calculate peak-to-peak voltage for ADC2 (using bot ADC's scaling)
     const uint16_t *samples_2 = ads8689_get_bot_pool();
     int16_t adc_min_2 = 32767;
     int16_t adc_max_2 = -32768;
@@ -100,10 +101,11 @@ static void process_fft(void)
         if (sample < adc_min_2) adc_min_2 = sample;
         if (sample > adc_max_2) adc_max_2 = sample;
     }
-    measured_vpp_2 = (float)(adc_max_2 - adc_min_2) * volts_per_count;
+    measured_vpp_2 = (float)(adc_max_2 - adc_min_2) * volts_per_count_bot;
 
-    // Auto-range FSR based on signal level
-    ads8689_auto_range(measured_vpp);
+    // Auto-range FSR independently for each ADC
+    ads8689_auto_range_top(measured_vpp);
+    ads8689_auto_range_bot(measured_vpp_2);
 
     // Run FFT in-place
     dsps_fft2r_fc32(fft_input, POOL_SIZE);
@@ -131,11 +133,13 @@ static void send_fft_data(void)
         }
     }
 
-    // Get current FSR voltage
-    float fsr_v = ads8689_get_fsr_voltage(ads8689_get_fsr());
+    // Get current FSR voltages for each ADC
+    float fsr_v_top = ads8689_get_fsr_voltage(ads8689_get_fsr_top());
+    float fsr_v_bot = ads8689_get_fsr_voltage(ads8689_get_fsr_bot());
 
     // Send via UDP
-    network_send_fft(magnitudes, NUM_BINS, max_mag, measured_vpp, measured_vpp_2, fsr_v);
+    network_send_fft(magnitudes, NUM_BINS, max_mag, measured_vpp, measured_vpp_2,
+                     fsr_v_top, fsr_v_bot);
 
     gpio_set_level(PIN_NUM_LED4, 0);
 }

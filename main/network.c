@@ -103,7 +103,8 @@ void network_udp_init(void)
 }
 
 void network_send_fft(const float *magnitudes, int num_bins,
-                      float max_mag, float vpp, float vpp2, float fsr_voltage)
+                      float max_mag, float vpp, float vpp2,
+                      float fsr_voltage_top, float fsr_voltage_bot)
 {
     if (udp_sock < 0) {
         return;
@@ -134,8 +135,12 @@ void network_send_fft(const float *magnitudes, int num_bins,
     memcpy(ptr, &vpp2, sizeof(float));
     ptr += sizeof(float);
 
-    // Current FSR voltage (float, little-endian)
-    memcpy(ptr, &fsr_voltage, sizeof(float));
+    // FSR voltage for top ADC (float, little-endian)
+    memcpy(ptr, &fsr_voltage_top, sizeof(float));
+    ptr += sizeof(float);
+
+    // FSR voltage for bottom ADC (float, little-endian)
+    memcpy(ptr, &fsr_voltage_bot, sizeof(float));
     ptr += sizeof(float);
 
     // Scaled magnitudes (uint16, little-endian)
@@ -146,8 +151,8 @@ void network_send_fft(const float *magnitudes, int num_bins,
         ptr += 2;
     }
 
-    // Calculate actual packet size
-    int packet_size = 4 + 4 + 4 + 4 + 4 + (num_bins * 2);
+    // Calculate actual packet size (sync + max_mag + vpp1 + vpp2 + fsr_top + fsr_bot + magnitudes)
+    int packet_size = 4 + 4 + 4 + 4 + 4 + 4 + (num_bins * 2);
 
     // Send UDP packet
     int err = sendto(udp_sock, udp_packet, packet_size, 0,

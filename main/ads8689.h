@@ -61,14 +61,29 @@ const uint16_t* ads8689_get_top_pool(void);
 const uint16_t* ads8689_get_bot_pool(void);
 
 /**
- * Set FSR on both daisy-chained ADS8689 devices
+ * Set FSR on both daisy-chained ADS8689 devices (legacy, sets both to same value)
  */
 void ads8689_set_fsr(ads8689_fsr_t fsr);
 
 /**
- * Get current FSR setting
+ * Set FSR on top ADC only (first in daisy chain)
  */
-ads8689_fsr_t ads8689_get_fsr(void);
+void ads8689_set_fsr_top(ads8689_fsr_t fsr);
+
+/**
+ * Set FSR on bottom ADC only (second in daisy chain)
+ */
+void ads8689_set_fsr_bot(ads8689_fsr_t fsr);
+
+/**
+ * Get current FSR setting for top ADC
+ */
+ads8689_fsr_t ads8689_get_fsr_top(void);
+
+/**
+ * Get current FSR setting for bottom ADC
+ */
+ads8689_fsr_t ads8689_get_fsr_bot(void);
 
 /**
  * Get FSR voltage for a given FSR setting (± voltage)
@@ -76,20 +91,32 @@ ads8689_fsr_t ads8689_get_fsr(void);
 float ads8689_get_fsr_voltage(ads8689_fsr_t fsr);
 
 /**
- * Get current volts per ADC count
+ * Get current volts per ADC count for top ADC
  */
-float ads8689_get_volts_per_count(void);
+float ads8689_get_volts_per_count_top(void);
 
 /**
- * Get current magnitude to Vpeak scaling factor
+ * Get current volts per ADC count for bottom ADC
+ */
+float ads8689_get_volts_per_count_bot(void);
+
+/**
+ * Get current magnitude to Vpeak scaling factor (uses top ADC FSR)
  */
 float ads8689_get_mag_to_vpeak(void);
 
 /**
- * Auto-range FSR based on measured Vpp
- * @param vpp Peak-to-peak voltage measured
+ * Auto-range FSR for top ADC based on measured Vpp
+ * @param vpp Peak-to-peak voltage measured from top ADC
  * @return true if FSR was changed
  */
-bool ads8689_auto_range(float vpp);
+bool ads8689_auto_range_top(float vpp);
+
+/**
+ * Auto-range FSR for bottom ADC based on measured Vpp
+ * @param vpp Peak-to-peak voltage measured from bottom ADC
+ * @return true if FSR was changed
+ */
+bool ads8689_auto_range_bot(float vpp);
 
 #endif // ADS8689_H

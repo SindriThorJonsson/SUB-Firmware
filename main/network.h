@@ -32,9 +32,11 @@ void network_udp_init(void);
  * @param max_mag Maximum magnitude value (for scaling)
  * @param vpp Peak-to-peak voltage measurement (ADC1)
  * @param vpp2 Peak-to-peak voltage measurement (ADC2)
- * @param fsr_voltage Current FSR voltage setting
+ * @param fsr_voltage_top FSR voltage setting for top ADC (ADC1)
+ * @param fsr_voltage_bot FSR voltage setting for bottom ADC (ADC2)
  */
 void network_send_fft(const float *magnitudes, int num_bins,
-                      float max_mag, float vpp, float vpp2, float fsr_voltage);
+                      float max_mag, float vpp, float vpp2,
+                      float fsr_voltage_top, float fsr_voltage_bot);
 
 #endif // NETWORK_H
