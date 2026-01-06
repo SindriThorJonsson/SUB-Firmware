@@ -104,7 +104,8 @@ void network_udp_init(void)
 
 void network_send_fft(const float *magnitudes, int num_bins,
                       float max_mag, float vpp, float vpp2,
-                      float fsr_voltage_top, float fsr_voltage_bot)
+                      float fsr_voltage_top, float fsr_voltage_bot,
+                      bool leak_detected)
 {
     if (udp_sock < 0) {
         return;
@@ -143,6 +144,10 @@ void network_send_fft(const float *magnitudes, int num_bins,
     memcpy(ptr, &fsr_voltage_bot, sizeof(float));
     ptr += sizeof(float);
 
+    // Leak sensor status (1 byte)
+    *ptr = leak_detected ? 1 : 0;
+    ptr += 1;
+
     // Scaled magnitudes (uint16, little-endian)
     for (int i = 0; i < num_bins; i++) {
         uint16_t val = (uint16_t)(magnitudes[i] * scale);
@@ -151,8 +156,8 @@ void network_send_fft(const float *magnitudes, int num_bins,
         ptr += 2;
     }
 
-    // Calculate actual packet size (sync + max_mag + vpp1 + vpp2 + fsr_top + fsr_bot + magnitudes)
-    int packet_size = 4 + 4 + 4 + 4 + 4 + 4 + (num_bins * 2);
+    // Calculate actual packet size (sync + max_mag + vpp1 + vpp2 + fsr_top + fsr_bot + leak + magnitudes)
+    int packet_size = 4 + 4 + 4 + 4 + 4 + 4 + 1 + (num_bins * 2);
 
     // Send UDP packet
     int err = sendto(udp_sock, udp_packet, packet_size, 0,

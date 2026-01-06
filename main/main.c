@@ -137,9 +137,12 @@ static void send_fft_data(void)
     float fsr_v_top = ads8689_get_fsr_voltage(ads8689_get_fsr_top());
     float fsr_v_bot = ads8689_get_fsr_voltage(ads8689_get_fsr_bot());
 
+    // Read leak sensor status
+    bool leak_detected = gpio_get_level(PIN_NUM_INPUT) != 0;
+
     // Send via UDP
     network_send_fft(magnitudes, NUM_BINS, max_mag, measured_vpp, measured_vpp_2,
-                     fsr_v_top, fsr_v_bot);
+                     fsr_v_top, fsr_v_bot, leak_detected);
 
     gpio_set_level(PIN_NUM_LED4, 0);
 }

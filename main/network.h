@@ -2,6 +2,7 @@
 #define NETWORK_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 // =============================================================================
 // Configuration
@@ -34,9 +35,11 @@ void network_udp_init(void);
  * @param vpp2 Peak-to-peak voltage measurement (ADC2)
  * @param fsr_voltage_top FSR voltage setting for top ADC (ADC1)
  * @param fsr_voltage_bot FSR voltage setting for bottom ADC (ADC2)
+ * @param leak_detected True if leak sensor is triggered
  */
 void network_send_fft(const float *magnitudes, int num_bins,
                       float max_mag, float vpp, float vpp2,
-                      float fsr_voltage_top, float fsr_voltage_bot);
+                      float fsr_voltage_top, float fsr_voltage_bot,
+                      bool leak_detected);
 
 #endif // NETWORK_H
