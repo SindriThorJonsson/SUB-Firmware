@@ -36,10 +36,7 @@ static const char *FSR_NAMES[FSR_COUNT] = {
     "±12.288V", "±10.24V", "±6.144V", "±5.12V", "±2.56V"
 };
 
-// Auto-range thresholds
-#define FSR_UPSCALE_THRESH   0.90f
-#define FSR_DOWNSCALE_THRESH 0.40f
-#define FSR_HYSTERESIS_COUNT 3
+#define ADS_FIXED_FSR FSR_PM_5V12
 
 // =============================================================================
 // Voltage Scaling Constants
@@ -58,17 +55,11 @@ static DMA_ATTR uint16_t bot_pool[ADS8689_POOL_SIZE];
 static size_t pool_pos = 0;
 
 // Per-ADC FSR state
-static ads8689_fsr_t current_fsr_top = FSR_PM_12V288;
-static ads8689_fsr_t current_fsr_bot = FSR_PM_12V288;
-static float volts_per_count_top = 12.288f / 32768.0f;
-static float volts_per_count_bot = 12.288f / 32768.0f;
-static float mag_to_vpeak = FFT_SCALE * (12.288f / 32768.0f);
-
-// Per-ADC hysteresis state
-static int fsr_switch_counter_top = 0;
-static int fsr_switch_counter_bot = 0;
-static ads8689_fsr_t fsr_pending_top = FSR_PM_12V288;
-static ads8689_fsr_t fsr_pending_bot = FSR_PM_12V288;
+static ads8689_fsr_t current_fsr_top = ADS_FIXED_FSR;
+static ads8689_fsr_t current_fsr_bot = ADS_FIXED_FSR;
+static float volts_per_count_top = 5.12f / 32768.0f;
+static float volts_per_count_bot = 5.12f / 32768.0f;
+static float mag_to_vpeak = FFT_SCALE * (5.12f / 32768.0f);
 
 // SPI transaction buffers (keep out of stack)
 static uint8_t tx_buf[8] = {0};
@@ -145,7 +136,7 @@ void ads8689_init(void)
 {
     spi_bus_init();
     hardware_reset();
-    ads8689_set_fsr(FSR_PM_12V288);  // Sets both ADCs to same initial FSR
+    ads8689_set_fsr(ADS_FIXED_FSR);
     ESP_LOGI(TAG, "Initialized with FSR top=%s, bot=%s",
              FSR_NAMES[current_fsr_top], FSR_NAMES[current_fsr_bot]);
 }
@@ -159,8 +150,10 @@ bool IRAM_ATTR ads8689_read_sample(void)
         return false;
     }
 
-    top_pool[pool_pos] = (uint16_t)(rx_buf[1] | (rx_buf[0] << 8));
-    bot_pool[pool_pos] = (uint16_t)(rx_buf[5] | (rx_buf[4] << 8));
+    // In the 2-device daisy chain, data shifts out in reverse device order.
+    // Map samples so "top" PGA/gain control uses top ADC data consistently.
+    top_pool[pool_pos] = (uint16_t)(rx_buf[5] | (rx_buf[4] << 8));
+    bot_pool[pool_pos] = (uint16_t)(rx_buf[1] | (rx_buf[0] << 8));
     pool_pos++;
 
     return (pool_pos >= ADS8689_POOL_SIZE);
@@ -188,7 +181,12 @@ const uint16_t* ads8689_get_bot_pool(void)
 
 void ads8689_set_fsr(ads8689_fsr_t fsr)
 {
-    if (fsr >= FSR_COUNT) return;
+    if (fsr != ADS_FIXED_FSR) {
+        ESP_LOGW(TAG, "Ignoring requested FSR %s, forcing %s",
+                 (fsr < FSR_COUNT) ? FSR_NAMES[fsr] : "invalid",
+                 FSR_NAMES[ADS_FIXED_FSR]);
+    }
+    fsr = ADS_FIXED_FSR;
 
     uint8_t tx_data[8] = {
         0xD0, 0x14, 0x00, (uint8_t)fsr,  // Top ADC (first in chain)
@@ -216,7 +214,12 @@ void ads8689_set_fsr(ads8689_fsr_t fsr)
 
 void ads8689_set_fsr_top(ads8689_fsr_t fsr)
 {
-    if (fsr >= FSR_COUNT) return;
+    if (fsr != ADS_FIXED_FSR) {
+        ESP_LOGW(TAG, "Ignoring requested top FSR %s, forcing %s",
+                 (fsr < FSR_COUNT) ? FSR_NAMES[fsr] : "invalid",
+                 FSR_NAMES[ADS_FIXED_FSR]);
+    }
+    fsr = ADS_FIXED_FSR;
 
     uint8_t tx_data[8] = {
         0xD0, 0x14, 0x00, (uint8_t)fsr,  // Top ADC: set FSR
@@ -242,7 +245,12 @@ void ads8689_set_fsr_top(ads8689_fsr_t fsr)
 
 void ads8689_set_fsr_bot(ads8689_fsr_t fsr)
 {
-    if (fsr >= FSR_COUNT) return;
+    if (fsr != ADS_FIXED_FSR) {
+        ESP_LOGW(TAG, "Ignoring requested bot FSR %s, forcing %s",
+                 (fsr < FSR_COUNT) ? FSR_NAMES[fsr] : "invalid",
+                 FSR_NAMES[ADS_FIXED_FSR]);
+    }
+    fsr = ADS_FIXED_FSR;
 
     uint8_t tx_data[8] = {
         0x00, 0x00, 0x00, 0x00,          // Top ADC: NOP
@@ -299,78 +307,12 @@ float ads8689_get_mag_to_vpeak(void)
 
 bool ads8689_auto_range_top(float vpp)
 {
-    float current_full_scale_vpp = FSR_VOLTAGE[current_fsr_top] * 2.0f;
-    float utilization = vpp / current_full_scale_vpp;
-
-    ads8689_fsr_t desired_fsr = current_fsr_top;
-
-    // Check if we need to upscale (signal too large)
-    if (utilization > FSR_UPSCALE_THRESH && current_fsr_top > FSR_PM_12V288) {
-        desired_fsr = (ads8689_fsr_t)(current_fsr_top - 1);
-    }
-    // Check if we can downscale (signal small, can increase resolution)
-    else if (utilization < FSR_DOWNSCALE_THRESH && current_fsr_top < FSR_PM_2V56) {
-        float next_full_scale_vpp = FSR_VOLTAGE[current_fsr_top + 1] * 2.0f;
-        if (vpp < next_full_scale_vpp * FSR_UPSCALE_THRESH) {
-            desired_fsr = (ads8689_fsr_t)(current_fsr_top + 1);
-        }
-    }
-
-    // Hysteresis: only switch after N consecutive frames requesting same change
-    if (desired_fsr != current_fsr_top) {
-        if (desired_fsr == fsr_pending_top) {
-            fsr_switch_counter_top++;
-            if (fsr_switch_counter_top >= FSR_HYSTERESIS_COUNT) {
-                ads8689_set_fsr_top(desired_fsr);
-                fsr_switch_counter_top = 0;
-                return true;
-            }
-        } else {
-            fsr_pending_top = desired_fsr;
-            fsr_switch_counter_top = 1;
-        }
-    } else {
-        fsr_switch_counter_top = 0;
-    }
-
+    (void)vpp;
     return false;
 }
 
 bool ads8689_auto_range_bot(float vpp)
 {
-    float current_full_scale_vpp = FSR_VOLTAGE[current_fsr_bot] * 2.0f;
-    float utilization = vpp / current_full_scale_vpp;
-
-    ads8689_fsr_t desired_fsr = current_fsr_bot;
-
-    // Check if we need to upscale (signal too large)
-    if (utilization > FSR_UPSCALE_THRESH && current_fsr_bot > FSR_PM_12V288) {
-        desired_fsr = (ads8689_fsr_t)(current_fsr_bot - 1);
-    }
-    // Check if we can downscale (signal small, can increase resolution)
-    else if (utilization < FSR_DOWNSCALE_THRESH && current_fsr_bot < FSR_PM_2V56) {
-        float next_full_scale_vpp = FSR_VOLTAGE[current_fsr_bot + 1] * 2.0f;
-        if (vpp < next_full_scale_vpp * FSR_UPSCALE_THRESH) {
-            desired_fsr = (ads8689_fsr_t)(current_fsr_bot + 1);
-        }
-    }
-
-    // Hysteresis: only switch after N consecutive frames requesting same change
-    if (desired_fsr != current_fsr_bot) {
-        if (desired_fsr == fsr_pending_bot) {
-            fsr_switch_counter_bot++;
-            if (fsr_switch_counter_bot >= FSR_HYSTERESIS_COUNT) {
-                ads8689_set_fsr_bot(desired_fsr);
-                fsr_switch_counter_bot = 0;
-                return true;
-            }
-        } else {
-            fsr_pending_bot = desired_fsr;
-            fsr_switch_counter_bot = 1;
-        }
-    } else {
-        fsr_switch_counter_bot = 0;
-    }
-
+    (void)vpp;
     return false;
 }

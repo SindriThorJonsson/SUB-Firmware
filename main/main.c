@@ -8,7 +8,10 @@
 #include "esp_log.h"
 #include "esp_dsp.h"
 
+#include "esp_ldo_regulator.h"
+
 #include "ads8689.h"
+#include "pga854.h"
 #include "network.h"
 
 static const char *TAG = "MAIN";
@@ -20,9 +23,6 @@ static const char *TAG = "MAIN";
 #define PIN_NUM_LED4  21
 #define PIN_NUM_LED5  22
 #define PIN_NUM_LED6  26
-#define PIN_NUM_LED7  27
-#define PIN_NUM_LED8  32
-#define PIN_NUM_LED9  33
 #define PIN_NUM_INPUT 23
 
 // =============================================================================
@@ -53,6 +53,10 @@ static float window[POOL_SIZE];
 static float magnitudes[POOL_SIZE / 2];
 static float measured_vpp = 0.0f;
 static float measured_vpp_2 = 0.0f;
+static float measured_vpp_adc_top = 0.0f;
+static float measured_vpp_adc_bot = 0.0f;
+static float control_vpp_adc_top = 0.0f;
+static float control_vpp_adc_bot = 0.0f;
 
 // =============================================================================
 // Timer Helper
@@ -71,51 +75,81 @@ static void process_fft(void)
 {
     gpio_set_level(PIN_NUM_LED5, 1);
 
-    const uint16_t *samples = ads8689_get_top_pool();
-    float volts_per_count_top = ads8689_get_volts_per_count_top();
-    float volts_per_count_bot = ads8689_get_volts_per_count_bot();
-    float mag_to_vpeak = ads8689_get_mag_to_vpeak();
+    const float rms_to_vpp = 2.0f * 1.41421356f;   // Sine-equivalent Vpp from RMS
+    const float spike_limit_factor = 3.5f;         // Limit one-sample spikes in auto-gain path
+    const uint16_t *samples_top = ads8689_get_top_pool();
+    const uint16_t *samples_bot = ads8689_get_bot_pool();
+    float volts_per_count_top_adc = ads8689_get_volts_per_count_top();
+    float volts_per_count_bot_adc = ads8689_get_volts_per_count_bot();
+    float mag_to_vpeak_adc = ads8689_get_mag_to_vpeak();
+    float gain_top = pga854_get_gain_value(pga854_get_gain_top());
+    float gain_bot = pga854_get_gain_value(pga854_get_gain_bot());
 
-    // Find min/max ADC values for Vpp calculation
-    int16_t adc_min = 32767;
-    int16_t adc_max = -32768;
-
-    // Apply window and convert to float
+    // Top channel Vpp (input to top PGA chain).
+    int16_t adc_min_top = 32767;
+    int16_t adc_max_top = -32768;
+    int64_t adc_sum_top = 0;
+    int64_t adc_sum_sq_top = 0;
     for (int i = 0; i < POOL_SIZE; i++) {
-        int16_t sample = (int16_t)(samples[i] ^ 0x8000);  // Convert to signed
-        if (sample < adc_min) adc_min = sample;
-        if (sample > adc_max) adc_max = sample;
-        fft_input[i * 2] = (float)sample * window[i];
+        int16_t sample_top = (int16_t)(samples_top[i] ^ 0x8000);
+        if (sample_top < adc_min_top) adc_min_top = sample_top;
+        if (sample_top > adc_max_top) adc_max_top = sample_top;
+        adc_sum_top += sample_top;
+        adc_sum_sq_top += (int32_t)sample_top * (int32_t)sample_top;
+    }
+    measured_vpp_adc_top = (float)(adc_max_top - adc_min_top) * volts_per_count_top_adc;
+    float adc_mean_top = (float)adc_sum_top / (float)POOL_SIZE;
+    float adc_mean_sq_top = (float)adc_sum_sq_top / (float)POOL_SIZE;
+    float adc_var_top = adc_mean_sq_top - (adc_mean_top * adc_mean_top);
+    if (adc_var_top < 0.0f) adc_var_top = 0.0f;
+    float rms_vpp_adc_top = sqrtf(adc_var_top) * volts_per_count_top_adc * rms_to_vpp;
+    control_vpp_adc_top = fminf(measured_vpp_adc_top, rms_vpp_adc_top * spike_limit_factor);
+
+    // Bottom channel Vpp and mean for FFT/DC removal.
+    int16_t adc_min_bot = 32767;
+    int16_t adc_max_bot = -32768;
+    int64_t adc_sum_bot = 0;
+    int64_t adc_sum_sq_bot = 0;
+
+    // First pass on bottom channel: collect min/max and mean for DC removal.
+    for (int i = 0; i < POOL_SIZE; i++) {
+        int16_t sample_bot = (int16_t)(samples_bot[i] ^ 0x8000);  // Convert to signed
+        if (sample_bot < adc_min_bot) adc_min_bot = sample_bot;
+        if (sample_bot > adc_max_bot) adc_max_bot = sample_bot;
+        adc_sum_bot += sample_bot;
+        adc_sum_sq_bot += (int32_t)sample_bot * (int32_t)sample_bot;
+    }
+    float adc_mean_bot = (float)adc_sum_bot / (float)POOL_SIZE;
+
+    // Second pass on bottom channel: remove DC and apply window for FFT.
+    for (int i = 0; i < POOL_SIZE; i++) {
+        int16_t sample_bot = (int16_t)(samples_bot[i] ^ 0x8000);
+        float centered_sample = (float)sample_bot - adc_mean_bot;
+        fft_input[i * 2] = centered_sample * window[i];
         fft_input[i * 2 + 1] = 0.0f;
     }
 
-    // Calculate peak-to-peak voltage for ADC1 (using top ADC's scaling)
-    measured_vpp = (float)(adc_max - adc_min) * volts_per_count_top;
+    measured_vpp_adc_bot = (float)(adc_max_bot - adc_min_bot) * volts_per_count_bot_adc;
+    float adc_mean_sq_bot = (float)adc_sum_sq_bot / (float)POOL_SIZE;
+    float adc_var_bot = adc_mean_sq_bot - (adc_mean_bot * adc_mean_bot);
+    if (adc_var_bot < 0.0f) adc_var_bot = 0.0f;
+    float rms_vpp_adc_bot = sqrtf(adc_var_bot) * volts_per_count_bot_adc * rms_to_vpp;
+    control_vpp_adc_bot = fminf(measured_vpp_adc_bot, rms_vpp_adc_bot * spike_limit_factor);
 
-    // Calculate peak-to-peak voltage for ADC2 (using bot ADC's scaling)
-    const uint16_t *samples_2 = ads8689_get_bot_pool();
-    int16_t adc_min_2 = 32767;
-    int16_t adc_max_2 = -32768;
-    for (int i = 0; i < POOL_SIZE; i++) {
-        int16_t sample = (int16_t)(samples_2[i] ^ 0x8000);
-        if (sample < adc_min_2) adc_min_2 = sample;
-        if (sample > adc_max_2) adc_max_2 = sample;
-    }
-    measured_vpp_2 = (float)(adc_max_2 - adc_min_2) * volts_per_count_bot;
-
-    // Auto-range FSR independently for each ADC
-    ads8689_auto_range_top(measured_vpp);
-    ads8689_auto_range_bot(measured_vpp_2);
+    // Report input-referred voltages (before PGA gain).
+    measured_vpp = measured_vpp_adc_top / gain_top;
+    measured_vpp_2 = measured_vpp_adc_bot / gain_bot;
 
     // Run FFT in-place
     dsps_fft2r_fc32(fft_input, POOL_SIZE);
     dsps_bit_rev_fc32(fft_input, POOL_SIZE);
 
-    // Calculate magnitudes in peak volts (Vpk)
+    // FFT magnitudes are from bottom-channel ADC-side peak volts (Vpk).
+    // GUI converts these to input-referred values using reported bottom gain.
     for (int i = 0; i < POOL_SIZE / 2; i++) {
         float real = fft_input[i * 2];
         float imag = fft_input[i * 2 + 1];
-        magnitudes[i] = sqrtf(real * real + imag * imag) * mag_to_vpeak;
+        magnitudes[i] = sqrtf(real * real + imag * imag) * mag_to_vpeak_adc;
     }
 
     gpio_set_level(PIN_NUM_LED5, 0);
@@ -127,22 +161,25 @@ static void send_fft_data(void)
 
     // Find max magnitude for scaling
     float max_mag = 0.0f;
-    for (int i = 0; i < NUM_BINS; i++) {
+    // Skip DC bin; DC offset is not useful for signal level display.
+    for (int i = 1; i < NUM_BINS; i++) {
         if (magnitudes[i] > max_mag) {
             max_mag = magnitudes[i];
         }
     }
 
-    // Get current FSR voltages for each ADC
+    // ADC full-scale voltage (±V) is fixed at 5.12 V for both channels.
     float fsr_v_top = ads8689_get_fsr_voltage(ads8689_get_fsr_top());
     float fsr_v_bot = ads8689_get_fsr_voltage(ads8689_get_fsr_bot());
+    float gain_top = pga854_get_gain_value(pga854_get_gain_top());
+    float gain_bot = pga854_get_gain_value(pga854_get_gain_bot());
 
     // Read leak sensor status
     bool leak_detected = gpio_get_level(PIN_NUM_INPUT) != 0;
 
     // Send via UDP
     network_send_fft(magnitudes, NUM_BINS, max_mag, measured_vpp, measured_vpp_2,
-                     fsr_v_top, fsr_v_bot, leak_detected);
+                     fsr_v_top, fsr_v_bot, gain_top, gain_bot, leak_detected);
 
     gpio_set_level(PIN_NUM_LED4, 0);
 }
@@ -174,6 +211,8 @@ static void IRAM_ATTR spi_task(void *arg)
             // Process FFT and send UDP (non-time-critical)
             process_fft();
             send_fft_data();
+            pga854_auto_range_top(control_vpp_adc_top);
+            pga854_auto_range_bot(control_vpp_adc_bot);
 
             // Update status LED based on external input
             gpio_set_level(PIN_NUM_LED6, gpio_get_level(PIN_NUM_INPUT));
@@ -195,9 +234,7 @@ static void gpio_init(void)
     // LED outputs
     gpio_config_t led_conf = {
         .pin_bit_mask = (1ULL << PIN_NUM_LED3) | (1ULL << PIN_NUM_LED4) |
-                        (1ULL << PIN_NUM_LED5) | (1ULL << PIN_NUM_LED6) |
-                        (1ULL << PIN_NUM_LED7) | (1ULL << PIN_NUM_LED8) |
-                        (1ULL << PIN_NUM_LED9),
+                        (1ULL << PIN_NUM_LED5) | (1ULL << PIN_NUM_LED6),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -222,9 +259,6 @@ static void set_all_leds(int level)
     gpio_set_level(PIN_NUM_LED4, level);
     gpio_set_level(PIN_NUM_LED5, level);
     gpio_set_level(PIN_NUM_LED6, level);
-    gpio_set_level(PIN_NUM_LED7, level);
-    gpio_set_level(PIN_NUM_LED8, level);
-    gpio_set_level(PIN_NUM_LED9, level);
 }
 
 // =============================================================================
@@ -248,9 +282,23 @@ static void timer_init(void)
 // =============================================================================
 void app_main(void)
 {
+    // Enable LDO VO4 in bypass mode (3300 mV = pass-through of VDD_LDO).
+    // This powers VDD_IO_5 (pin 85), which is the IO voltage domain for
+    // GPIO 46-48 (PGA-T ADD0/1/2). Without this the domain is unpowered
+    // and those pads only weakly drive to ~1.5 V.
+    static esp_ldo_channel_handle_t s_ldo_vo4;
+    esp_ldo_channel_config_t ldo_cfg = {
+        .chan_id    = 4,
+        .voltage_mv = 3300,
+    };
+    ESP_ERROR_CHECK(esp_ldo_acquire_channel(&ldo_cfg, &s_ldo_vo4));
+
     // Initialize GPIO and turn on all LEDs during startup
     gpio_init();
     set_all_leds(1);
+
+    // Initialize PGA gain control.
+    pga854_init();
 
     // Initialize network (blocks until connected)
     network_init();
@@ -261,7 +309,7 @@ void app_main(void)
     // Turn off remaining startup LEDs
     set_all_leds(0);
 
-    // Initialize ADC
+    // Initialize ADC (fixed full-swing at +/-5.12 V)
     ads8689_init();
 
     // Initialize timer for precise sampling

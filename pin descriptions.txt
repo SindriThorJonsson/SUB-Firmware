@@ -6,10 +6,9 @@ LED3 = gpio 20
 LED4 = gpio 21
 LED5 = gpio 22
 LED6 = gpio 26
-
-LED7 = gpio 27
-LED8 = gpio 32
-LED9 = gpio 33
+LED7 = retired (reused for PGA-B ADD2 on gpio 27)
+LED8 = retired (reused for PGA-B ADD1 on gpio 32)
+LED9 = retired (reused for PGA-B ADD0 on gpio 33)
 
 ####### ADC's ########
 SCLK        = gpio 16
@@ -23,6 +22,14 @@ RST-T       = gpio 14
 RST-B       = gpio 4
 RVS ADC-T   = gpio 6
 RVS ADC_B   = gpio 3
+
+####### PGA854 ########
+PGA-T ADD0  = gpio 48
+PGA-T ADD1  = gpio 47
+PGA-T ADD2  = gpio 46
+PGA-B ADD0  = gpio 33
+PGA-B ADD1  = gpio 32
+PGA-B ADD2  = gpio 27
 
 ####### Misc ########
 LEAK_SENSE = gpio 23 (unused for now)

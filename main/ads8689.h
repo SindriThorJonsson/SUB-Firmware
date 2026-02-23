@@ -61,17 +61,20 @@ const uint16_t* ads8689_get_top_pool(void);
 const uint16_t* ads8689_get_bot_pool(void);
 
 /**
- * Set FSR on both daisy-chained ADS8689 devices (legacy, sets both to same value)
+ * Set FSR on both daisy-chained ADS8689 devices.
+ * Runtime is locked to FSR_PM_5V12; other requests are ignored.
  */
 void ads8689_set_fsr(ads8689_fsr_t fsr);
 
 /**
- * Set FSR on top ADC only (first in daisy chain)
+ * Set FSR on top ADC only (first in daisy chain).
+ * Runtime is locked to FSR_PM_5V12; other requests are ignored.
  */
 void ads8689_set_fsr_top(ads8689_fsr_t fsr);
 
 /**
- * Set FSR on bottom ADC only (second in daisy chain)
+ * Set FSR on bottom ADC only (second in daisy chain).
+ * Runtime is locked to FSR_PM_5V12; other requests are ignored.
  */
 void ads8689_set_fsr_bot(ads8689_fsr_t fsr);
 
@@ -106,16 +109,12 @@ float ads8689_get_volts_per_count_bot(void);
 float ads8689_get_mag_to_vpeak(void);
 
 /**
- * Auto-range FSR for top ADC based on measured Vpp
- * @param vpp Peak-to-peak voltage measured from top ADC
- * @return true if FSR was changed
+ * Legacy API retained for compatibility (no-op when ADS FSR is fixed).
  */
 bool ads8689_auto_range_top(float vpp);
 
 /**
- * Auto-range FSR for bottom ADC based on measured Vpp
- * @param vpp Peak-to-peak voltage measured from bottom ADC
- * @return true if FSR was changed
+ * Legacy API retained for compatibility (no-op when ADS FSR is fixed).
  */
 bool ads8689_auto_range_bot(float vpp);
 

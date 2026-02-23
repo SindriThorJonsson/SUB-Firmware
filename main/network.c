@@ -23,7 +23,8 @@ static int udp_sock = -1;
 static struct sockaddr_in dest_addr;
 
 // Packet buffer - sized for max expected packet
-// Format: sync(4) + max_mag(4) + vpp1(4) + vpp2(4) + fsr_v(4) + magnitudes(NUM_BINS * 2)
+// Format: sync(4) + max_mag(4) + vpp1(4) + vpp2(4) + fsr1(4) + fsr2(4) + leak(1)
+//       + magnitudes(NUM_BINS*2) + gain1(4) + gain2(4)
 #define MAX_PACKET_SIZE 2048
 static uint8_t udp_packet[MAX_PACKET_SIZE];
 
@@ -105,6 +106,7 @@ void network_udp_init(void)
 void network_send_fft(const float *magnitudes, int num_bins,
                       float max_mag, float vpp, float vpp2,
                       float fsr_voltage_top, float fsr_voltage_bot,
+                      float gain_top, float gain_bot,
                       bool leak_detected)
 {
     if (udp_sock < 0) {
@@ -136,11 +138,11 @@ void network_send_fft(const float *magnitudes, int num_bins,
     memcpy(ptr, &vpp2, sizeof(float));
     ptr += sizeof(float);
 
-    // FSR voltage for top ADC (float, little-endian)
+    // ADC full-scale (top channel, float, little-endian)
     memcpy(ptr, &fsr_voltage_top, sizeof(float));
     ptr += sizeof(float);
 
-    // FSR voltage for bottom ADC (float, little-endian)
+    // ADC full-scale (bottom channel, float, little-endian)
     memcpy(ptr, &fsr_voltage_bot, sizeof(float));
     ptr += sizeof(float);
 
@@ -156,8 +158,16 @@ void network_send_fft(const float *magnitudes, int num_bins,
         ptr += 2;
     }
 
-    // Calculate actual packet size (sync + max_mag + vpp1 + vpp2 + fsr_top + fsr_bot + leak + magnitudes)
-    int packet_size = 4 + 4 + 4 + 4 + 4 + 4 + 1 + (num_bins * 2);
+    // Gain top (float, little-endian)
+    memcpy(ptr, &gain_top, sizeof(float));
+    ptr += sizeof(float);
+
+    // Gain bottom (float, little-endian)
+    memcpy(ptr, &gain_bot, sizeof(float));
+    ptr += sizeof(float);
+
+    // sync + max_mag + vpp1 + vpp2 + fsr1 + fsr2 + leak + magnitudes + gain1 + gain2
+    int packet_size = 4 + 4 + 4 + 4 + 4 + 4 + 1 + (num_bins * 2) + 4 + 4;
 
     // Send UDP packet
     int err = sendto(udp_sock, udp_packet, packet_size, 0,
