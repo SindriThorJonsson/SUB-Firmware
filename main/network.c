@@ -1,4 +1,5 @@
 #include "network.h"
+#include <errno.h>
 #include <string.h>
 #include "esp_log.h"
 #include "esp_eth.h"
@@ -19,14 +20,19 @@ static EventGroupHandle_t eth_event_group;
 // =============================================================================
 // UDP State
 // =============================================================================
-static int udp_sock = -1;
-static struct sockaddr_in dest_addr;
+static int udp_sock_bot = -1;
+static int udp_sock_top = -1;
+static struct sockaddr_in dest_addr_bot;
+static struct sockaddr_in dest_addr_top;
+static uint32_t bot_tx_count = 0;
+static uint32_t top_tx_count = 0;
 
 // Packet buffer - sized for max expected packet
-// Format: sync(4) + max_mag(4) + vpp1(4) + vpp2(4) + fsr1(4) + fsr2(4) + leak(1)
-//       + magnitudes(NUM_BINS*2) + gain1(4) + gain2(4)
+// Format: max_mag(4) + input_vpp(4) + fsr_voltage(4) + leak(1)
+//       + magnitudes(num_bins*2) + gain(4)
 #define MAX_PACKET_SIZE 2048
-static uint8_t udp_packet[MAX_PACKET_SIZE];
+static uint8_t udp_packet_bot[MAX_PACKET_SIZE];
+static uint8_t udp_packet_top[MAX_PACKET_SIZE];
 
 // =============================================================================
 // Private Functions
@@ -47,6 +53,83 @@ static void eth_event_handler(void *arg, esp_event_base_t event_base,
             ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
             ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
             xEventGroupSetBits(eth_event_group, ETH_CONNECTED_BIT);
+        }
+    }
+}
+
+static void send_fft_packet(int udp_sock,
+                            uint8_t *udp_packet,
+                            const struct sockaddr_in *dest_addr,
+                            const char *channel,
+                            uint32_t *tx_count,
+                            const float *magnitudes,
+                            int num_bins,
+                            float max_mag,
+                            float vpp,
+                            float fsr_voltage,
+                            float gain,
+                            bool leak_detected)
+{
+    if (udp_sock < 0 || udp_packet == NULL || magnitudes == NULL || num_bins <= 0) {
+        return;
+    }
+
+    int packet_size = 17 + (num_bins * 2);
+    if (packet_size > MAX_PACKET_SIZE) {
+        ESP_LOGE(TAG, "%s packet too large (%d bytes)", channel, packet_size);
+        return;
+    }
+
+    // Calculate scale factor (avoid division by zero)
+    float scale = (max_mag > 0.0f) ? (65535.0f / max_mag) : 1.0f;
+
+    // Build UDP packet
+    uint8_t *ptr = udp_packet;
+
+    // Max magnitude (float, little-endian)
+    memcpy(ptr, &max_mag, sizeof(float));
+    ptr += sizeof(float);
+
+    // Input-referred peak-to-peak voltage (float, little-endian)
+    memcpy(ptr, &vpp, sizeof(float));
+    ptr += sizeof(float);
+
+    // ADC full-scale (float, little-endian)
+    memcpy(ptr, &fsr_voltage, sizeof(float));
+    ptr += sizeof(float);
+
+    // Leak sensor status (1 byte)
+    *ptr = leak_detected ? 1 : 0;
+    ptr += 1;
+
+    // Scaled magnitudes (uint16, little-endian)
+    for (int i = 0; i < num_bins; i++) {
+        float scaled = magnitudes[i] * scale;
+        if (scaled < 0.0f) {
+            scaled = 0.0f;
+        } else if (scaled > 65535.0f) {
+            scaled = 65535.0f;
+        }
+        uint16_t val = (uint16_t)scaled;
+        ptr[0] = val & 0xFF;
+        ptr[1] = (val >> 8) & 0xFF;
+        ptr += 2;
+    }
+
+    // PGA gain (float, little-endian)
+    memcpy(ptr, &gain, sizeof(float));
+
+    // Send UDP packet
+    int err = sendto(udp_sock, udp_packet, packet_size, 0,
+                     (const struct sockaddr *)dest_addr, sizeof(*dest_addr));
+    if (err < 0) {
+        ESP_LOGE(TAG, "%s UDP send failed: errno %d", channel, errno);
+    } else if (err != packet_size) {
+        ESP_LOGW(TAG, "%s UDP short send: %d/%d bytes", channel, err, packet_size);
+    } else if (tx_count != NULL) {
+        (*tx_count)++;
+        if (((*tx_count) & 0xFFU) == 0U) {
+            ESP_LOGI(TAG, "%s UDP tx count=%lu", channel, (unsigned long)(*tx_count));
         }
     }
 }
@@ -91,88 +174,52 @@ void network_init(void)
 
 void network_udp_init(void)
 {
-    dest_addr.sin_addr.s_addr = inet_addr(UDP_TARGET_IP);
-    dest_addr.sin_family = AF_INET;
-    dest_addr.sin_port = htons(UDP_TARGET_PORT);
+    memset(&dest_addr_bot, 0, sizeof(dest_addr_bot));
+    memset(&dest_addr_top, 0, sizeof(dest_addr_top));
 
-    udp_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
-    if (udp_sock < 0) {
-        ESP_LOGE(TAG, "Failed to create UDP socket");
+    dest_addr_bot.sin_addr.s_addr = inet_addr(UDP_TARGET_IP);
+    dest_addr_bot.sin_family = AF_INET;
+    dest_addr_bot.sin_port = htons(UDP_TARGET_PORT_BOT);
+
+    dest_addr_top.sin_addr.s_addr = inet_addr(UDP_TARGET_IP);
+    dest_addr_top.sin_family = AF_INET;
+    dest_addr_top.sin_port = htons(UDP_TARGET_PORT_TOP);
+
+    udp_sock_bot = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (udp_sock_bot < 0) {
+        ESP_LOGE(TAG, "Failed to create BOT UDP socket");
         return;
     }
-    ESP_LOGI(TAG, "UDP socket created, target %s:%d", UDP_TARGET_IP, UDP_TARGET_PORT);
+
+    udp_sock_top = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (udp_sock_top < 0) {
+        ESP_LOGE(TAG, "Failed to create TOP UDP socket");
+        close(udp_sock_bot);
+        udp_sock_bot = -1;
+        return;
+    }
+
+    ESP_LOGI(TAG, "UDP socket created, BOT %s:%d TOP %s:%d",
+             UDP_TARGET_IP, UDP_TARGET_PORT_BOT,
+             UDP_TARGET_IP, UDP_TARGET_PORT_TOP);
 }
 
-void network_send_fft(const float *magnitudes, int num_bins,
-                      float max_mag, float vpp, float vpp2,
-                      float fsr_voltage_top, float fsr_voltage_bot,
-                      float gain_top, float gain_bot,
-                      bool leak_detected)
+void network_send_fft_bot(const float *magnitudes, int num_bins,
+                          float max_mag, float vpp,
+                          float fsr_voltage, float gain,
+                          bool leak_detected)
 {
-    if (udp_sock < 0) {
-        return;
-    }
+    send_fft_packet(udp_sock_bot, udp_packet_bot, &dest_addr_bot, "BOT", &bot_tx_count,
+                    magnitudes, num_bins,
+                    max_mag, vpp, fsr_voltage, gain, leak_detected);
+}
 
-    // Calculate scale factor (avoid division by zero)
-    float scale = (max_mag > 0.0f) ? (65535.0f / max_mag) : 1.0f;
-
-    // Build UDP packet
-    uint8_t *ptr = udp_packet;
-
-    // Sync marker (4 bytes of 0xFF)
-    ptr[0] = 0xFF;
-    ptr[1] = 0xFF;
-    ptr[2] = 0xFF;
-    ptr[3] = 0xFF;
-    ptr += 4;
-
-    // Max magnitude (float, little-endian)
-    memcpy(ptr, &max_mag, sizeof(float));
-    ptr += sizeof(float);
-
-    // Peak-to-peak voltage ADC1 (float, little-endian)
-    memcpy(ptr, &vpp, sizeof(float));
-    ptr += sizeof(float);
-
-    // Peak-to-peak voltage ADC2 (float, little-endian)
-    memcpy(ptr, &vpp2, sizeof(float));
-    ptr += sizeof(float);
-
-    // ADC full-scale (top channel, float, little-endian)
-    memcpy(ptr, &fsr_voltage_top, sizeof(float));
-    ptr += sizeof(float);
-
-    // ADC full-scale (bottom channel, float, little-endian)
-    memcpy(ptr, &fsr_voltage_bot, sizeof(float));
-    ptr += sizeof(float);
-
-    // Leak sensor status (1 byte)
-    *ptr = leak_detected ? 1 : 0;
-    ptr += 1;
-
-    // Scaled magnitudes (uint16, little-endian)
-    for (int i = 0; i < num_bins; i++) {
-        uint16_t val = (uint16_t)(magnitudes[i] * scale);
-        ptr[0] = val & 0xFF;
-        ptr[1] = (val >> 8) & 0xFF;
-        ptr += 2;
-    }
-
-    // Gain top (float, little-endian)
-    memcpy(ptr, &gain_top, sizeof(float));
-    ptr += sizeof(float);
-
-    // Gain bottom (float, little-endian)
-    memcpy(ptr, &gain_bot, sizeof(float));
-    ptr += sizeof(float);
-
-    // sync + max_mag + vpp1 + vpp2 + fsr1 + fsr2 + leak + magnitudes + gain1 + gain2
-    int packet_size = 4 + 4 + 4 + 4 + 4 + 4 + 1 + (num_bins * 2) + 4 + 4;
-
-    // Send UDP packet
-    int err = sendto(udp_sock, udp_packet, packet_size, 0,
-                     (struct sockaddr *)&dest_addr, sizeof(dest_addr));
-    if (err < 0) {
-        ESP_LOGE(TAG, "UDP send failed: errno %d", errno);
-    }
+void network_send_fft_top(const float *magnitudes, int num_bins,
+                          float max_mag, float vpp,
+                          float fsr_voltage, float gain,
+                          bool leak_detected)
+{
+    send_fft_packet(udp_sock_top, udp_packet_top, &dest_addr_top, "TOP", &top_tx_count,
+                    magnitudes, num_bins,
+                    max_mag, vpp, fsr_voltage, gain, leak_detected);
 }

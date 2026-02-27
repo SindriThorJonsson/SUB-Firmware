@@ -50,9 +50,10 @@ static portMUX_TYPE timing_mux = portMUX_INITIALIZER_UNLOCKED;
 // FFT buffers
 static float fft_input[POOL_SIZE * 2];
 static float window[POOL_SIZE];
-static float magnitudes[POOL_SIZE / 2];
-static float measured_vpp = 0.0f;
-static float measured_vpp_2 = 0.0f;
+static float magnitudes_top[POOL_SIZE / 2];
+static float magnitudes_bot[POOL_SIZE / 2];
+static float measured_vpp_top = 0.0f;
+static float measured_vpp_bot = 0.0f;
 static float measured_vpp_adc_top = 0.0f;
 static float measured_vpp_adc_bot = 0.0f;
 static float control_vpp_adc_top = 0.0f;
@@ -71,6 +72,39 @@ static inline uint64_t IRAM_ATTR gptimer_now_ticks(void)
 // =============================================================================
 // FFT Processing
 // =============================================================================
+static void compute_fft_magnitudes(const uint16_t *samples,
+                                   float adc_mean,
+                                   float mag_to_vpeak_adc,
+                                   float *out_magnitudes)
+{
+    for (int i = 0; i < POOL_SIZE; i++) {
+        int16_t sample = (int16_t)(samples[i] ^ 0x8000);
+        float centered_sample = (float)sample - adc_mean;
+        fft_input[i * 2] = centered_sample * window[i];
+        fft_input[i * 2 + 1] = 0.0f;
+    }
+
+    dsps_fft2r_fc32(fft_input, POOL_SIZE);
+    dsps_bit_rev_fc32(fft_input, POOL_SIZE);
+
+    for (int i = 0; i < POOL_SIZE / 2; i++) {
+        float real = fft_input[i * 2];
+        float imag = fft_input[i * 2 + 1];
+        out_magnitudes[i] = sqrtf(real * real + imag * imag) * mag_to_vpeak_adc;
+    }
+}
+
+static float find_max_magnitude(const float *magnitudes, int num_bins)
+{
+    float max_mag = 0.0f;
+    for (int i = 1; i < num_bins; i++) {
+        if (magnitudes[i] > max_mag) {
+            max_mag = magnitudes[i];
+        }
+    }
+    return max_mag;
+}
+
 static void process_fft(void)
 {
     gpio_set_level(PIN_NUM_LED5, 1);
@@ -81,7 +115,11 @@ static void process_fft(void)
     const uint16_t *samples_bot = ads8689_get_bot_pool();
     float volts_per_count_top_adc = ads8689_get_volts_per_count_top();
     float volts_per_count_bot_adc = ads8689_get_volts_per_count_bot();
-    float mag_to_vpeak_adc = ads8689_get_mag_to_vpeak();
+    float mag_to_vpeak_top_adc = ads8689_get_mag_to_vpeak();
+    float mag_to_vpeak_bot_adc = mag_to_vpeak_top_adc;
+    if (volts_per_count_top_adc > 0.0f) {
+        mag_to_vpeak_bot_adc *= (volts_per_count_bot_adc / volts_per_count_top_adc);
+    }
     float gain_top = pga854_get_gain_value(pga854_get_gain_top());
     float gain_bot = pga854_get_gain_value(pga854_get_gain_bot());
 
@@ -121,14 +159,6 @@ static void process_fft(void)
     }
     float adc_mean_bot = (float)adc_sum_bot / (float)POOL_SIZE;
 
-    // Second pass on bottom channel: remove DC and apply window for FFT.
-    for (int i = 0; i < POOL_SIZE; i++) {
-        int16_t sample_bot = (int16_t)(samples_bot[i] ^ 0x8000);
-        float centered_sample = (float)sample_bot - adc_mean_bot;
-        fft_input[i * 2] = centered_sample * window[i];
-        fft_input[i * 2 + 1] = 0.0f;
-    }
-
     measured_vpp_adc_bot = (float)(adc_max_bot - adc_min_bot) * volts_per_count_bot_adc;
     float adc_mean_sq_bot = (float)adc_sum_sq_bot / (float)POOL_SIZE;
     float adc_var_bot = adc_mean_sq_bot - (adc_mean_bot * adc_mean_bot);
@@ -137,20 +167,11 @@ static void process_fft(void)
     control_vpp_adc_bot = fminf(measured_vpp_adc_bot, rms_vpp_adc_bot * spike_limit_factor);
 
     // Report input-referred voltages (before PGA gain).
-    measured_vpp = measured_vpp_adc_top / gain_top;
-    measured_vpp_2 = measured_vpp_adc_bot / gain_bot;
+    measured_vpp_top = measured_vpp_adc_top / gain_top;
+    measured_vpp_bot = measured_vpp_adc_bot / gain_bot;
 
-    // Run FFT in-place
-    dsps_fft2r_fc32(fft_input, POOL_SIZE);
-    dsps_bit_rev_fc32(fft_input, POOL_SIZE);
-
-    // FFT magnitudes are from bottom-channel ADC-side peak volts (Vpk).
-    // GUI converts these to input-referred values using reported bottom gain.
-    for (int i = 0; i < POOL_SIZE / 2; i++) {
-        float real = fft_input[i * 2];
-        float imag = fft_input[i * 2 + 1];
-        magnitudes[i] = sqrtf(real * real + imag * imag) * mag_to_vpeak_adc;
-    }
+    compute_fft_magnitudes(samples_top, adc_mean_top, mag_to_vpeak_top_adc, magnitudes_top);
+    compute_fft_magnitudes(samples_bot, adc_mean_bot, mag_to_vpeak_bot_adc, magnitudes_bot);
 
     gpio_set_level(PIN_NUM_LED5, 0);
 }
@@ -159,14 +180,9 @@ static void send_fft_data(void)
 {
     gpio_set_level(PIN_NUM_LED4, 1);
 
-    // Find max magnitude for scaling
-    float max_mag = 0.0f;
     // Skip DC bin; DC offset is not useful for signal level display.
-    for (int i = 1; i < NUM_BINS; i++) {
-        if (magnitudes[i] > max_mag) {
-            max_mag = magnitudes[i];
-        }
-    }
+    float max_mag_top = find_max_magnitude(magnitudes_top, NUM_BINS);
+    float max_mag_bot = find_max_magnitude(magnitudes_bot, NUM_BINS);
 
     // ADC full-scale voltage (±V) is fixed at 5.12 V for both channels.
     float fsr_v_top = ads8689_get_fsr_voltage(ads8689_get_fsr_top());
@@ -177,9 +193,11 @@ static void send_fft_data(void)
     // Read leak sensor status
     bool leak_detected = gpio_get_level(PIN_NUM_INPUT) != 0;
 
-    // Send via UDP
-    network_send_fft(magnitudes, NUM_BINS, max_mag, measured_vpp, measured_vpp_2,
-                     fsr_v_top, fsr_v_bot, gain_top, gain_bot, leak_detected);
+    // Send bottom and top antenna FFT data in separate UDP streams.
+    network_send_fft_bot(magnitudes_bot, NUM_BINS, max_mag_bot, measured_vpp_bot,
+                         fsr_v_bot, gain_bot, leak_detected);
+    network_send_fft_top(magnitudes_top, NUM_BINS, max_mag_top, measured_vpp_top,
+                         fsr_v_top, gain_top, leak_detected);
 
     gpio_set_level(PIN_NUM_LED4, 0);
 }

@@ -9,6 +9,7 @@ managed_components/
 .venv/
 __pycache__/
 *.pyc
+.cache/
 
 # Data files
 *.csv
