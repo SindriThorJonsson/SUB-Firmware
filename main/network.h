@@ -10,6 +10,7 @@
 #define UDP_TARGET_IP       "192.168.1.100"
 #define UDP_TARGET_PORT_BOT 15005
 #define UDP_TARGET_PORT_TOP 15006
+#define FFT_PACKET_BLOCK_BINS 24
 
 // =============================================================================
 // Public API
@@ -29,9 +30,22 @@ void network_udp_init(void);
 /**
  * Send bottom-antenna FFT magnitude data via UDP
  *
+ * Packet payload layout (little-endian):
+ *   float max_mag
+ *   float input_vpp
+ *   float fsr_voltage
+ *   float pga_gain
+ *   uint8 leak_detected
+ *   uint16 block_scale[ceil(num_bins/FFT_PACKET_BLOCK_BINS)]
+ *   uint8 bins_q8[num_bins]
+ *
+ * Bins are quantized per block to preserve low-level detail.
+ * block_scale is each block's max, normalized to max_mag (0..65535).
+ * bins_q8 are normalized to each block max (0..255).
+ *
  * @param magnitudes Array of FFT magnitude values (Vpk)
  * @param num_bins Number of FFT bins to send
- * @param max_mag Maximum magnitude value (for scaling)
+ * @param max_mag Maximum magnitude value in this FFT frame
  * @param vpp Input-referred peak-to-peak voltage (bottom channel)
  * @param fsr_voltage ADC full-scale (±V) for bottom channel
  * @param gain Current PGA gain for bottom channel

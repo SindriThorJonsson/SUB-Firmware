@@ -28,8 +28,8 @@ static uint32_t bot_tx_count = 0;
 static uint32_t top_tx_count = 0;
 
 // Packet buffer - sized for max expected packet
-// Format: max_mag(4) + input_vpp(4) + fsr_voltage(4) + leak(1)
-//       + magnitudes(num_bins*2) + gain(4)
+// Format: max_mag(4) + input_vpp(4) + fsr_voltage(4) + gain(4) + leak(1)
+//       + block_scales(ceil(num_bins/FFT_PACKET_BLOCK_BINS)*2) + bins_q8(num_bins)
 #define MAX_PACKET_SIZE 2048
 static uint8_t udp_packet_bot[MAX_PACKET_SIZE];
 static uint8_t udp_packet_top[MAX_PACKET_SIZE];
@@ -74,14 +74,15 @@ static void send_fft_packet(int udp_sock,
         return;
     }
 
-    int packet_size = 17 + (num_bins * 2);
+    int block_count = (num_bins + FFT_PACKET_BLOCK_BINS - 1) / FFT_PACKET_BLOCK_BINS;
+    int packet_size = 17 + (block_count * 2) + num_bins;
     if (packet_size > MAX_PACKET_SIZE) {
         ESP_LOGE(TAG, "%s packet too large (%d bytes)", channel, packet_size);
         return;
     }
 
-    // Calculate scale factor (avoid division by zero)
-    float scale = (max_mag > 0.0f) ? (65535.0f / max_mag) : 1.0f;
+    float max_to_u16_scale = (max_mag > 0.0f) ? (65535.0f / max_mag) : 0.0f;
+    float u16_to_max_scale = (max_mag > 0.0f) ? (max_mag / 65535.0f) : 0.0f;
 
     // Build UDP packet
     uint8_t *ptr = udp_packet;
@@ -98,26 +99,68 @@ static void send_fft_packet(int udp_sock,
     memcpy(ptr, &fsr_voltage, sizeof(float));
     ptr += sizeof(float);
 
+    // PGA gain (float, little-endian)
+    memcpy(ptr, &gain, sizeof(float));
+    ptr += sizeof(float);
+
     // Leak sensor status (1 byte)
     *ptr = leak_detected ? 1 : 0;
     ptr += 1;
 
-    // Scaled magnitudes (uint16, little-endian)
-    for (int i = 0; i < num_bins; i++) {
-        float scaled = magnitudes[i] * scale;
+    uint8_t *block_scale_base = ptr;
+    uint8_t *block_scale_ptr = block_scale_base;
+    uint8_t *bins_ptr = block_scale_base + (block_count * 2);
+
+    // Write per-block maxima as u16 fractions of max_mag.
+    for (int block = 0; block < block_count; block++) {
+        int start = block * FFT_PACKET_BLOCK_BINS;
+        int end = start + FFT_PACKET_BLOCK_BINS;
+        if (end > num_bins) {
+            end = num_bins;
+        }
+
+        float block_max = 0.0f;
+        for (int i = start; i < end; i++) {
+            if (magnitudes[i] > block_max) {
+                block_max = magnitudes[i];
+            }
+        }
+
+        float scaled = block_max * max_to_u16_scale;
         if (scaled < 0.0f) {
             scaled = 0.0f;
         } else if (scaled > 65535.0f) {
             scaled = 65535.0f;
         }
-        uint16_t val = (uint16_t)scaled;
-        ptr[0] = val & 0xFF;
-        ptr[1] = (val >> 8) & 0xFF;
-        ptr += 2;
+
+        uint16_t block_scale = (uint16_t)(scaled + 0.5f);
+        block_scale_ptr[0] = block_scale & 0xFF;
+        block_scale_ptr[1] = (block_scale >> 8) & 0xFF;
+        block_scale_ptr += 2;
     }
 
-    // PGA gain (float, little-endian)
-    memcpy(ptr, &gain, sizeof(float));
+    // Quantize bins to u8 within each block using the quantized block maxima.
+    for (int block = 0; block < block_count; block++) {
+        int start = block * FFT_PACKET_BLOCK_BINS;
+        int end = start + FFT_PACKET_BLOCK_BINS;
+        if (end > num_bins) {
+            end = num_bins;
+        }
+
+        uint16_t block_scale = (uint16_t)(block_scale_base[block * 2] | (block_scale_base[block * 2 + 1] << 8));
+        float block_max = (float)block_scale * u16_to_max_scale;
+        float block_to_u8_scale = (block_max > 0.0f) ? (255.0f / block_max) : 0.0f;
+
+        for (int i = start; i < end; i++) {
+            float scaled = magnitudes[i] * block_to_u8_scale;
+            if (scaled < 0.0f) {
+                scaled = 0.0f;
+            } else if (scaled > 255.0f) {
+                scaled = 255.0f;
+            }
+            *bins_ptr++ = (uint8_t)(scaled + 0.5f);
+        }
+    }
 
     // Send UDP packet
     int err = sendto(udp_sock, udp_packet, packet_size, 0,
