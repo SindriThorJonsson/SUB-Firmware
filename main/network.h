@@ -11,6 +11,7 @@
 #define UDP_TARGET_PORT_BOT 15005
 #define UDP_TARGET_PORT_TOP 15006
 #define FFT_PACKET_BLOCK_BINS 24
+#define UDP_HEARTBEAT_PORT    15007
 
 // =============================================================================
 // Public API
@@ -65,5 +66,22 @@ void network_send_fft_top(const float *magnitudes, int num_bins,
                           float max_mag, float vpp,
                           float fsr_voltage, float gain,
                           bool leak_detected);
+
+/**
+ * Check if Ethernet link is up and IP address is obtained.
+ */
+bool network_is_connected(void);
+
+/**
+ * Start the heartbeat listener task (non-blocking UDP on UDP_HEARTBEAT_PORT).
+ * Must be called after network_udp_init().
+ */
+void network_start_heartbeat_listener(void);
+
+/**
+ * Get the tick count of the last received heartbeat packet.
+ * Returns 0 if no heartbeat has ever been received.
+ */
+uint32_t network_get_last_heartbeat_tick(void);
 
 #endif // NETWORK_H

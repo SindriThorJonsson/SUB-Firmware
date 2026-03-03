@@ -215,6 +215,11 @@ void network_init(void)
     xEventGroupWaitBits(eth_event_group, ETH_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
 }
 
+bool network_is_connected(void)
+{
+    return (xEventGroupGetBits(eth_event_group) & ETH_CONNECTED_BIT) != 0;
+}
+
 void network_udp_init(void)
 {
     memset(&dest_addr_bot, 0, sizeof(dest_addr_bot));
@@ -247,6 +252,60 @@ void network_udp_init(void)
              UDP_TARGET_IP, UDP_TARGET_PORT_TOP);
 }
 
+// =============================================================================
+// Heartbeat Listener
+// =============================================================================
+static volatile TickType_t last_heartbeat_tick = 0;
+
+static void heartbeat_task(void *arg)
+{
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    if (sock < 0) {
+        ESP_LOGE(TAG, "Heartbeat socket creation failed: errno %d", errno);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    struct sockaddr_in bind_addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons(UDP_HEARTBEAT_PORT),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
+    if (bind(sock, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+        ESP_LOGE(TAG, "Heartbeat bind failed: errno %d", errno);
+        close(sock);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    // Set receive timeout so the task doesn't block forever
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    ESP_LOGI(TAG, "Heartbeat listener on port %d", UDP_HEARTBEAT_PORT);
+
+    uint8_t buf[4];
+    while (true) {
+        int len = recvfrom(sock, buf, sizeof(buf), 0, NULL, NULL);
+        if (len > 0) {
+            last_heartbeat_tick = xTaskGetTickCount();
+        }
+    }
+}
+
+void network_start_heartbeat_listener(void)
+{
+    xTaskCreatePinnedToCore(heartbeat_task, "heartbeat", 2048, NULL, 1, NULL, 0);
+}
+
+uint32_t network_get_last_heartbeat_tick(void)
+{
+    return (uint32_t)last_heartbeat_tick;
+}
+
+// =============================================================================
+// FFT Packet Transmission
+// =============================================================================
 void network_send_fft_bot(const float *magnitudes, int num_bins,
                           float max_mag, float vpp,
                           float fsr_voltage, float gain,

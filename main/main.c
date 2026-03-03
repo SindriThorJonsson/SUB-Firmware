@@ -107,8 +107,6 @@ static float find_max_magnitude(const float *magnitudes, int num_bins)
 
 static void process_fft(void)
 {
-    gpio_set_level(PIN_NUM_LED5, 1);
-
     const float rms_to_vpp = 2.0f * 1.41421356f;   // Sine-equivalent Vpp from RMS
     const float spike_limit_factor = 3.5f;         // Limit one-sample spikes in auto-gain path
     const uint16_t *samples_top = ads8689_get_top_pool();
@@ -172,14 +170,10 @@ static void process_fft(void)
 
     compute_fft_magnitudes(samples_top, adc_mean_top, mag_to_vpeak_top_adc, magnitudes_top);
     compute_fft_magnitudes(samples_bot, adc_mean_bot, mag_to_vpeak_bot_adc, magnitudes_bot);
-
-    gpio_set_level(PIN_NUM_LED5, 0);
 }
 
 static void send_fft_data(void)
 {
-    gpio_set_level(PIN_NUM_LED4, 1);
-
     // Skip DC bin; DC offset is not useful for signal level display.
     float max_mag_top = find_max_magnitude(magnitudes_top, NUM_BINS);
     float max_mag_bot = find_max_magnitude(magnitudes_bot, NUM_BINS);
@@ -198,8 +192,6 @@ static void send_fft_data(void)
                          fsr_v_bot, gain_bot, leak_detected);
     network_send_fft_top(magnitudes_top, NUM_BINS, max_mag_top, measured_vpp_top,
                          fsr_v_top, gain_top, leak_detected);
-
-    gpio_set_level(PIN_NUM_LED4, 0);
 }
 
 // =============================================================================
@@ -232,15 +224,58 @@ static void IRAM_ATTR spi_task(void *arg)
             pga854_auto_range_top(control_vpp_adc_top);
             pga854_auto_range_bot(control_vpp_adc_bot);
 
-            // Update status LED based on external input
-            gpio_set_level(PIN_NUM_LED6, gpio_get_level(PIN_NUM_INPUT));
-
             // Reset for next capture
             ads8689_reset_pool();
 
             // Re-sync timing after processing pause
             next_tick = gptimer_now_ticks() + period_ticks;
         }
+    }
+}
+
+// =============================================================================
+// LED Status Task (runs on core 0, does not affect SPI timing on core 1)
+// =============================================================================
+static void led_task(void *arg)
+{
+    // LED3 = power indicator, already ON from app_main
+    bool eth_blink = false;
+    bool hb_state = false;
+    TickType_t last_eth_blink = xTaskGetTickCount();
+    uint32_t prev_hb_tick = 0;
+
+    while (true) {
+        TickType_t now = xTaskGetTickCount();
+
+        // LED4: Ethernet status — fast blink (100ms) when connected, OFF when disconnected
+        if (network_is_connected()) {
+            if ((now - last_eth_blink) >= pdMS_TO_TICKS(100)) {
+                eth_blink = !eth_blink;
+                gpio_set_level(PIN_NUM_LED4, eth_blink);
+                last_eth_blink = now;
+            }
+        } else {
+            gpio_set_level(PIN_NUM_LED4, 0);
+            eth_blink = false;
+            last_eth_blink = now;
+        }
+
+        // LED5: Heartbeat from GUI — toggle on each received heartbeat,
+        // turn off if no heartbeat for 2 seconds.
+        uint32_t hb_tick = network_get_last_heartbeat_tick();
+        if (hb_tick != prev_hb_tick) {
+            hb_state = !hb_state;
+            gpio_set_level(PIN_NUM_LED5, hb_state);
+            prev_hb_tick = hb_tick;
+        } else if (hb_tick == 0 || (now - (TickType_t)hb_tick) > pdMS_TO_TICKS(2000)) {
+            gpio_set_level(PIN_NUM_LED5, 0);
+            hb_state = false;
+        }
+
+        // LED6: Leak sensor — mirror input pin
+        gpio_set_level(PIN_NUM_LED6, gpio_get_level(PIN_NUM_INPUT));
+
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
@@ -311,21 +346,21 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(esp_ldo_acquire_channel(&ldo_cfg, &s_ldo_vo4));
 
-    // Initialize GPIO and turn on all LEDs during startup
+    // Initialize GPIO and set LED3 as power indicator
     gpio_init();
-    set_all_leds(1);
+    set_all_leds(0);
+    gpio_set_level(PIN_NUM_LED3, 1);   // LED3: power ON
 
     // Initialize PGA gain control.
     pga854_init();
 
     // Initialize network (blocks until connected)
     network_init();
-    gpio_set_level(PIN_NUM_LED3, 0);
-
     network_udp_init();
+    network_start_heartbeat_listener();
 
-    // Turn off remaining startup LEDs
-    set_all_leds(0);
+    // Start LED status task on core 0 (low priority, no impact on SPI timing)
+    xTaskCreatePinnedToCore(led_task, "led_task", 2048, NULL, 1, NULL, 0);
 
     // Initialize ADC (fixed full-swing at +/-5.12 V)
     ads8689_init();
