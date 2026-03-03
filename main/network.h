@@ -73,6 +73,13 @@ void network_send_fft_top(const float *magnitudes, int num_bins,
 bool network_is_connected(void);
 
 /**
+ * Start HTTP server for runtime configuration (port 80).
+ * Provides GET / (status page) and POST /ip (set target IP).
+ * Must be called after network_udp_init().
+ */
+void network_start_http_server(void);
+
+/**
  * Start the heartbeat listener task (non-blocking UDP on UDP_HEARTBEAT_PORT).
  * Must be called after network_udp_init().
  */

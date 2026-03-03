@@ -5,6 +5,10 @@
 #include "esp_eth.h"
 #include "esp_netif.h"
 #include "esp_event.h"
+#include "esp_http_server.h"
+#include "mdns.h"
+#include "nvs_flash.h"
+#include "nvs.h"
 #include "lwip/sockets.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -26,6 +30,56 @@ static struct sockaddr_in dest_addr_bot;
 static struct sockaddr_in dest_addr_top;
 static uint32_t bot_tx_count = 0;
 static uint32_t top_tx_count = 0;
+
+// =============================================================================
+// Target IP (runtime-configurable, persisted to NVS)
+// =============================================================================
+static char target_ip[16] = UDP_TARGET_IP;
+
+static void load_target_ip(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open("network", NVS_READONLY, &nvs) == ESP_OK) {
+        size_t len = sizeof(target_ip);
+        if (nvs_get_str(nvs, "target_ip", target_ip, &len) == ESP_OK) {
+            ESP_LOGI(TAG, "Loaded target IP from NVS: %s", target_ip);
+        } else {
+            ESP_LOGI(TAG, "No target IP in NVS, using default: %s", target_ip);
+        }
+        nvs_close(nvs);
+    } else {
+        ESP_LOGI(TAG, "NVS open failed, using default IP: %s", target_ip);
+    }
+}
+
+static bool update_target_ip(const char *ip)
+{
+    // Validate IP address
+    uint32_t addr = inet_addr(ip);
+    if (addr == INADDR_NONE) {
+        ESP_LOGW(TAG, "Invalid IP address: %s", ip);
+        return false;
+    }
+
+    // Update destination addresses
+    dest_addr_bot.sin_addr.s_addr = addr;
+    dest_addr_top.sin_addr.s_addr = addr;
+
+    // Update local buffer
+    strncpy(target_ip, ip, sizeof(target_ip) - 1);
+    target_ip[sizeof(target_ip) - 1] = '\0';
+
+    // Persist to NVS
+    nvs_handle_t nvs;
+    if (nvs_open("network", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_set_str(nvs, "target_ip", target_ip);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+
+    ESP_LOGI(TAG, "Target IP updated to %s", target_ip);
+    return true;
+}
 
 // Packet buffer - sized for max expected packet
 // Format: max_mag(4) + input_vpp(4) + fsr_voltage(4) + gain(4) + leak(1)
@@ -222,14 +276,16 @@ bool network_is_connected(void)
 
 void network_udp_init(void)
 {
+    load_target_ip();
+
     memset(&dest_addr_bot, 0, sizeof(dest_addr_bot));
     memset(&dest_addr_top, 0, sizeof(dest_addr_top));
 
-    dest_addr_bot.sin_addr.s_addr = inet_addr(UDP_TARGET_IP);
+    dest_addr_bot.sin_addr.s_addr = inet_addr(target_ip);
     dest_addr_bot.sin_family = AF_INET;
     dest_addr_bot.sin_port = htons(UDP_TARGET_PORT_BOT);
 
-    dest_addr_top.sin_addr.s_addr = inet_addr(UDP_TARGET_IP);
+    dest_addr_top.sin_addr.s_addr = inet_addr(target_ip);
     dest_addr_top.sin_family = AF_INET;
     dest_addr_top.sin_port = htons(UDP_TARGET_PORT_TOP);
 
@@ -247,9 +303,8 @@ void network_udp_init(void)
         return;
     }
 
-    ESP_LOGI(TAG, "UDP socket created, BOT %s:%d TOP %s:%d",
-             UDP_TARGET_IP, UDP_TARGET_PORT_BOT,
-             UDP_TARGET_IP, UDP_TARGET_PORT_TOP);
+    ESP_LOGI(TAG, "UDP sockets created, target %s (BOT:%d TOP:%d)",
+             target_ip, UDP_TARGET_PORT_BOT, UDP_TARGET_PORT_TOP);
 }
 
 // =============================================================================
@@ -301,6 +356,91 @@ void network_start_heartbeat_listener(void)
 uint32_t network_get_last_heartbeat_tick(void)
 {
     return (uint32_t)last_heartbeat_tick;
+}
+
+// =============================================================================
+// HTTP Server
+// =============================================================================
+
+static esp_err_t http_get_handler(httpd_req_t *req)
+{
+    char html[512];
+    snprintf(html, sizeof(html),
+        "<!DOCTYPE html><html><body>"
+        "<h2>ESP32 UDP Target</h2>"
+        "<p>Current target IP: <b>%s</b></p>"
+        "<form method=\"POST\" action=\"/ip\">"
+        "<label>New IP: <input name=\"ip\" value=\"%s\" size=\"15\"></label> "
+        "<button type=\"submit\">Set</button>"
+        "</form>"
+        "</body></html>",
+        target_ip, target_ip);
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, html, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t http_post_ip_handler(httpd_req_t *req)
+{
+    char buf[64];
+    int len = httpd_req_recv(req, buf, sizeof(buf) - 1);
+    if (len <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty body");
+        return ESP_FAIL;
+    }
+    buf[len] = '\0';
+
+    // Parse "ip=x.x.x.x" form data
+    char *ip_value = NULL;
+    if (strncmp(buf, "ip=", 3) == 0) {
+        ip_value = buf + 3;
+    }
+
+    if (ip_value == NULL || !update_target_ip(ip_value)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid IP address");
+        return ESP_FAIL;
+    }
+
+    // Redirect back to root page
+    httpd_resp_set_status(req, "303 See Other");
+    httpd_resp_set_hdr(req, "Location", "/");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+void network_start_http_server(void)
+{
+    // Start mDNS so the device is reachable at http://cablefinder.local/
+    if (mdns_init() == ESP_OK) {
+        mdns_hostname_set("cablefinder");
+        mdns_instance_name_set("CableFinder");
+        mdns_service_add(NULL, "_http", "_tcp", 80, NULL, 0);
+        ESP_LOGI(TAG, "mDNS hostname: cablefinder.local");
+    } else {
+        ESP_LOGW(TAG, "mDNS init failed");
+    }
+
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    httpd_handle_t server = NULL;
+
+    if (httpd_start(&server, &config) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start HTTP server");
+        return;
+    }
+
+    httpd_uri_t get_root = {
+        .uri = "/",
+        .method = HTTP_GET,
+        .handler = http_get_handler,
+    };
+    httpd_register_uri_handler(server, &get_root);
+
+    httpd_uri_t post_ip = {
+        .uri = "/ip",
+        .method = HTTP_POST,
+        .handler = http_post_ip_handler,
+    };
+    httpd_register_uri_handler(server, &post_ip);
+
+    ESP_LOGI(TAG, "HTTP server started on port %d", config.server_port);
 }
 
 // =============================================================================

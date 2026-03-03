@@ -10,6 +10,7 @@
 
 #include "esp_ldo_regulator.h"
 
+#include "nvs_flash.h"
 #include "ads8689.h"
 #include "pga854.h"
 #include "network.h"
@@ -346,6 +347,14 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(esp_ldo_acquire_channel(&ldo_cfg, &s_ldo_vo4));
 
+    // Initialize NVS (required for persisting target IP)
+    esp_err_t nvs_err = nvs_flash_init();
+    if (nvs_err == ESP_ERR_NVS_NO_FREE_PAGES || nvs_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        nvs_err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(nvs_err);
+
     // Initialize GPIO and set LED3 as power indicator
     gpio_init();
     set_all_leds(0);
@@ -357,6 +366,7 @@ void app_main(void)
     // Initialize network (blocks until connected)
     network_init();
     network_udp_init();
+    network_start_http_server();
     network_start_heartbeat_listener();
 
     // Start LED status task on core 0 (low priority, no impact on SPI timing)
